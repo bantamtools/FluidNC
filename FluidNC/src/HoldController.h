@@ -45,6 +45,15 @@ void protocol_hold_complete();
 void protocol_do_feedhold(void* arg);
 void protocol_do_initiate_cycle();
 void protocol_do_cycle_start();
+// True when a cycle start would not resume now but be held for later: during the parking retract
+// (, replayed once the retract completes), or with the spindle-stop override active (the
+// suspend loop restores the spindle and then starts the cycle itself).
+bool hold_resume_would_defer();
+// An API resume's machine effect: protocol_do_cycle_start(), only when it acts at once. A resume
+// that would be deferred is dropped (false): an operator who joins the hold before the deferred
+// start runs would otherwise be overridden by it. The client already has its 202; the record is
+// unchanged, so its next read shows the job still paused.
+bool protocol_api_cycle_start();
 void protocol_exec_rt_suspend();
 
 // The Hold/SafetyDoor/Sleep branch of protocol_do_cycle_stop (was inline in that

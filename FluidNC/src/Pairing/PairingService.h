@@ -26,9 +26,10 @@
 //            Held only for RAM work on the book.
 //   No lock is held across X25519, HKDF, NVS or a listener (_writer aside,
 //   which is held across the NVS write by design).
-//   Under _writer a transaction takes the upload reservation (JobRecord.h,
-//   a non-blocking try in JobRecord's own critical section; GuardedTx.h
-//   step 2); the factory reset is handed one its caller holds.
+//   Every write takes the caller's slot claim (JobRecord.h SlotClaim; the
+//   dispatch claim of a $Pair line, the HTTP route's claim, or the menu's)
+//   and checks it is held under _writer (GuardedTx.h step 2); the claim is
+//   never released here.
 // A withBook callback must not call any Service method: read kid() and the
 // device public key before the call.
 // Ending a reservable item takes _writer first: clearFlows ($Pair/
@@ -42,6 +43,7 @@
 #include "PairCrypto.h"
 #include "PairPersist.h"
 #include "PairStore.h"
+#include "../JobRecord.h"
 
 #include <array>
 #include <atomic>
@@ -50,10 +52,6 @@
 #include <mutex>
 #include <string>
 #include <vector>
-
-namespace JobRec {
-class UploadReservation;  // JobRecord.h
-}
 
 namespace Pairing {
 
@@ -94,20 +92,21 @@ public:
     // committed in RAM but StorageError is returned (PROTOCOL.md 11.1). With
     // no usable device key (an empty kid), or after a boot that could not
     // read a slot, nothing is saved (StorageError).
-    Tx add(Record r);                        // $Pair/Add (caller generates id and K)
-    Tx forget(const std::string& clientId);  // also drops its counter
-    Tx forgetAll();                          // also clears counters
-    Tx allowOpen();
+    // Every write takes the caller's slot claim and is refused when it is not held.
+    Tx add(Record r, const JobRec::SlotClaim& c);                        // $Pair/Add (caller generates id and K)
+    Tx forget(const std::string& clientId, const JobRec::SlotClaim& c);  // also drops its counter
+    Tx forgetAll(const JobRec::SlotClaim& c);                            // also clears counters
+    Tx allowOpen(const JobRec::SlotClaim& c);
     // The factory reset (OLED menu only; never $RST or $NVX). Draws a new
     // device key (so the kid changes) before touching flash, then saves it
     // to both slots: enforcing, no devices, the new key. Allowed after a boot
     // that could not read a slot (the recovery path). Refused while a job
     // runs; a failed primary write leaves RAM and the old key unchanged
     // (StorageError); a failed mirror leaves the reset in effect in RAM and
-    // returns StorageError. Fires the listeners whenever RAM changed. `reserved` is the caller's
-    // upload reservation, taken before the call and kept through the settings
+    // returns StorageError. Fires the listeners whenever RAM changed. `claim` is the caller's
+    // menu claim, taken before the call and kept through the settings
     // reset and the restart (Protocol.cpp); refused when it is not held.
-    Tx resetForFactory(const JobRec::UploadReservation& reserved);
+    Tx resetForFactory(const JobRec::SlotClaim& claim);
 
     std::vector<DeviceInfo> list() const;  // snapshot for $Pair/List and the OLED
     Status                  status() const;
@@ -131,7 +130,7 @@ public:
     // window deadline is published for pairWindowOpen.
     void withBook(const std::function<void(FlowBook&)>& fn);
     // The guarded add, with the contract of PairRoutes::Ports::addFromFlow.
-    // Order: _writer; the upload reservation and the idle check (either
+    // Order: _writer; the caller's claim and the idle check (either
     // refused: settle(Refused), nothing else, so a refused add never reserves); the precommit under _flows (a
     // non-Ok result is settled and returned, nothing written); _flows
     // released; the NVS write; the RAM commit under _state; the settle under
@@ -140,7 +139,7 @@ public:
     // the settle nothing can throw (GuardedTx.h). `r` is moved into the
     // store; the caller wipes its own copy, and every store copy made here
     // is wiped.
-    Tx addFromFlow(Record&& r, const std::function<Tx(FlowBook&)>& precommit, const std::function<void(FlowBook&, Tx)>& settle);
+    Tx addFromFlow(Record&& r, const std::function<Tx(FlowBook&)>& precommit, const std::function<void(FlowBook&, Tx)>& settle, const JobRec::SlotClaim& c);
     // $Pair/CancelInvites: _writer, then _flows; ends every invite and code
     // session (a reserved session is left to its settle). Writes nothing.
     void clearFlows();
@@ -157,7 +156,7 @@ public:
     bool              deviceShared(const PairCrypto::Key32& clientPub, PairCrypto::Key32& shared) const;
     PairCrypto::Key32 devicePublic() const;  // under _state
 
-    // The idle half of the flash-write rule (UploadRefusalRules::pairingWriteAllowed).
+    // The state and planner half of the flash-write rule (UploadRefusalRules::pairingWriteAllowed); the slot claim is the rest.
     bool writeAllowedNow() const;
 
 private:
@@ -172,7 +171,7 @@ private:
     Persist::Saved persistStore(const PairStore& s, const std::array<uint8_t, 32>& priv, bool force);
     // The one transaction body (runGuardedTx in GuardedTx.h) behind every Tx
     // method and addFromFlow. The hooks are empty for a plain transaction.
-    Tx transact(const std::function<Tx(PairStore&)>& mutate, const FlowHooks& hooks = FlowHooks());
+    Tx transact(const std::function<Tx(PairStore&)>& mutate, const FlowHooks& hooks, const JobRec::SlotClaim& c);
     FlowLocks<std::mutex> flowLocks();
 
     mutable std::mutex _writer;

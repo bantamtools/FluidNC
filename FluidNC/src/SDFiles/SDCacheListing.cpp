@@ -6,7 +6,7 @@
 #include "src/SDFiles/SDCacheListing.h"
 
 #include <cstdio>   // snprintf
-#include <cstring>  // memcpy
+#include <cstring>
 #include <mutex>    // std::lock_guard (streamMenuCache)
 
 namespace {
@@ -79,12 +79,9 @@ static bool nextLine(const SDFileTable& table, ListingCursor& c, char* buf, size
                 p += snprintf(p, 8, "%d", c.sp);  // depth == current stack level
                 *p++ = '|';
 
-                // Real on-disk basename: re-prepend the completion prefix when set.
-                if (!dir && table.isCompleted(id)) {
-                    memcpy(p, kCompletionPrefix, kCompletionPrefixLen);  // UTF-8 checkmark
-                    p += kCompletionPrefixLen;
-                }
-                table.copyName(id, p, cap - static_cast<size_t>(p - buf));
+                // Real on-disk basename: the stored mark (✓ or ✗) then the name, for files
+                // and directories alike (ruling 11: a marked directory is stored stripped).
+                table.labelOf(id, p, cap - static_cast<size_t>(p - buf));
 
                 if (dir && c.sp + 1 <= static_cast<int>(kMaxDepth)) {
                     uint16_t first = 0, count = 0;

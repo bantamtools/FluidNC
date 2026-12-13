@@ -25,8 +25,12 @@ void Lineedit::echo_line() {
 void Lineedit::addchar(char c, bool echo) {
     char* p;
     if (thisaddr < maxaddr) {
-        if (endaddr < maxaddr)
+        if (endaddr < maxaddr) {
             ++endaddr;
+        } else {
+            // Buffer full: inserting mid-line shifts the last byte off the end.
+            overflow = true;
+        }
         for (p = endaddr; --p >= thisaddr + 1;) {
             *p = *(p - 1);
         }
@@ -40,6 +44,8 @@ void Lineedit::addchar(char c, bool echo) {
         for (; p > thisaddr; --p) {
             emit('\b');
         }
+    } else {
+        overflow = true;
     }
 }
 
@@ -370,6 +376,7 @@ void Lineedit::accept_word() {
 
 void Lineedit::restart() {
     needs_reecho = false;
+    overflow     = false;
     endaddr = thisaddr = startaddr;
     endaddr            = startaddr;
     escaping           = 0;

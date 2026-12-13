@@ -13,11 +13,16 @@
 namespace SDMenu {
 
 // Resolves a base-relative SD path ("/dir/sub/basename"; leading '/', no "/sd")
-// to the matching arena EntryId by walking components via findChild. A leading
-// checkmark prefix on the basename is stripped before matching (the arena stores
-// canonical names; on-disk paths may carry the U+2713 prefix). A trailing '/'
-// is tolerated. Returns kInvalidEntry for null/empty input, or if any component
-// does not match a live child.
+// to the matching arena EntryId by walking components via findChild. Each
+// component's leading mark (✓ or ✗) is stripped and its kind matched exactly
+// (the arena stores canonical names with the mark kind beside them), so /x, /✓x
+// and /✗x resolve to three entries. A trailing '/' is tolerated. Returns
+// kInvalidEntry for null/empty input, or if any component does not match a live
+// child.
 sdfiles::EntryId resolvePath(const sdfiles::SDFileTable& t, const char* path);
+
+// Strips a leading mark (✓ or ✗) from the component [start, start+len): advances
+// `start` and shortens `len` past it, and returns its kind (None when absent).
+MarkKind stripMarkInPlace(const char*& start, size_t& len);
 
 }  // namespace SDMenu

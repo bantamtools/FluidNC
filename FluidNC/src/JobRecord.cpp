@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Bantam Tools
 // Use of this source code is governed by a GPLv3 license (see LICENSE).
 #include "JobRecord.h"
+#include "MediaGen.h"  // the install re-checks the card generation and blind periods (spec 2.7 step 3)
 
 #include <cstddef>
 #include <cstdint>
@@ -392,15 +393,15 @@ void Machine::init(const Platform* p, uint64_t boot_id, uint32_t last_seq) {
     _teardown       = false;
     _teardownAdm    = Admission {};
     _fileEnd        = State::None;
-    _uploadReserved = false;
+    _operatorHold   = false;  // ruling 12, defence in depth
+    _unlockArmed    = false;  // a fresh boot: no API cancel to unlock after
     std::memset(_seen, 0, sizeof(_seen));
+    std::memset(_seenTag, 0, sizeof(_seenTag));
     _seenNext     = 0;
     _seenCount    = 0;
     _idsSaturated = false;
     std::memset(_seenAdmittedAt, 0, sizeof(_seenAdmittedAt));
-    _apiAdmissions    = 0;
     _forgottenThrough = 0;
-    _ringEvicted  = false;
     releaseAllControlsLocked();
     // A fresh boot: no pin, no reservation. Generations and the epoch stay monotonic.
     _pin[0]  = '\0';
@@ -411,18 +412,24 @@ void Machine::init(const Platform* p, uint64_t boot_id, uint32_t last_seq) {
     for (bool& held : _mutHeld) {
         held = false;
     }
+    // The operation slot: Free, no startup lines waiting. _slotIdGen stays monotonic, so a
+    // claim taken before init() is stale after it.
+    _slot           = Slot {};
+    _startupPending = false;
+    _rebootPending  = false;
+    clearLaunchLocked();  // no launch; _resetEpoch stays monotonic
 }
 
 const Record& Machine::ringAt(size_t i) const {
     const Record& r = _ring[i];
-    if (_hasLive && static_cast<Origin>(_live.origin) == Origin::Api && std::strcmp(r.token, _live.token) == 0) {
+    if (_hasLive && std::strcmp(r.token, _live.token) == 0) {
         return _live;
     }
     return r;
 }
 
 void Machine::retireLive() {
-    if (!_hasLive || static_cast<Origin>(_live.origin) != Origin::Api) {
+    if (!_hasLive) {
         return;
     }
     for (size_t i = 0; i < _ringCount; ++i) {
@@ -437,43 +444,61 @@ void Machine::ringInsert(const Record& r) {
     if (_ringCount == kRingSize) {
         std::memmove(&_ring[0], &_ring[1], sizeof(Record) * (kRingSize - 1));
         --_ringCount;
-        _ringEvicted = true;  // caller holds the section
     }
     _ring[_ringCount++] = r;
 }
 
-// Caller holds the section. Called only from apiAccept's install.
-void Machine::seenInsertLocked(const char* client_job_id, const uint8_t sha256[32]) {
+// Caller holds the section. Called only from the admission installs (apiAccept, admitUsb). `seq` is
+// the admitted record's.
+void Machine::seenInsertLocked(const char* client_job_id, SeenTag tag, const uint8_t digest[8], uint32_t seq) {
     uint8_t id[16];
-    if (!uuidKey(client_job_id, id)) {
+    if (digest == nullptr || !uuidKey(client_job_id, id)) {
         return;  // never key the set on an invalid or all-zero id
     }
     SeenEntry& e = _seen[_seenNext];
-    ++_apiAdmissions;
     if (_seenCount == kSeenIds) {
         _idsSaturated     = true;                          // an entry is overwritten, in this same section
-        _forgottenThrough = _seenAdmittedAt[_seenNext];    // the ID being forgotten was admitted at this count
+        _forgottenThrough = _seenAdmittedAt[_seenNext];    // the seq of the admission being forgotten
     } else {
         ++_seenCount;
     }
     std::memcpy(e.id, id, sizeof(id));
-    std::memcpy(e.digest, sha256, sizeof(e.digest));
-    _seenAdmittedAt[_seenNext] = _apiAdmissions;
+    std::memcpy(e.digest, digest, sizeof(e.digest));
+    _seenTag[_seenNext]        = static_cast<uint8_t>(tag);
+    _seenAdmittedAt[_seenNext] = seq;
     _seenNext = (_seenNext + 1) % kSeenIds;
+}
+
+// Ruling 7: an entry under another tag is OtherOrigin whatever its digest (an API digest is the
+// file's SHA-256, a USB one the path's: never comparable). Only bytes are compared.
+Seen Machine::seenLookupLocked(const uint8_t id[16], SeenTag tag, const uint8_t digest[8]) const {
+    for (size_t i = 0; i < _seenCount; ++i) {
+        if (std::memcmp(_seen[i].id, id, sizeof(_seen[i].id)) == 0) {
+            if (_seenTag[i] != static_cast<uint8_t>(tag)) {
+                return Seen::OtherOrigin;
+            }
+            return std::memcmp(_seen[i].digest, digest, sizeof(_seen[i].digest)) == 0 ? Seen::SameDigest : Seen::OtherDigest;
+        }
+    }
+    return Seen::Unknown;
+}
+
+bool Machine::seenAnyTagLocked(const uint8_t id[16]) const {
+    for (size_t i = 0; i < _seenCount; ++i) {
+        if (std::memcmp(_seen[i].id, id, sizeof(_seen[i].id)) == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 Seen Machine::seen(const char* client_job_id, const uint8_t sha256[32]) const {
     uint8_t id[16];
-    if (!uuidKey(client_job_id, id)) {
+    if (sha256 == nullptr || !uuidKey(client_job_id, id)) {
         return Seen::Unknown;
     }
     Guard g(*this);
-    for (size_t i = 0; i < _seenCount; ++i) {
-        if (std::memcmp(_seen[i].id, id, sizeof(id)) == 0) {
-            return std::memcmp(_seen[i].digest, sha256, sizeof(_seen[i].digest)) == 0 ? Seen::SameDigest : Seen::OtherDigest;
-        }
-    }
-    return Seen::Unknown;
+    return seenLookupLocked(id, SeenTag::Api, sha256);  // the first 8 bytes of the sha256
 }
 
 bool Machine::idsSaturated() const {
@@ -481,19 +506,14 @@ bool Machine::idsSaturated() const {
     return _idsSaturated;
 }
 
-uint32_t Machine::apiAdmissions() const {
+uint32_t Machine::newestSeq() const {
     Guard g(*this);
-    return _apiAdmissions;
+    return _seq;
 }
 
 uint32_t Machine::forgottenThrough() const {
     Guard g(*this);
     return _forgottenThrough;
-}
-
-bool Machine::ringEvicted() const {
-    Guard g(*this);
-    return _ringEvicted;
 }
 
 void Machine::beginRecord(Record& r, Origin o, uint32_t seq) const {
@@ -577,30 +597,39 @@ ExecResult Machine::beginExecute(const Admission& a, const ExecCheck& now) {
     return ExecResult::Mismatch;
 }
 
-bool Machine::needsExecCheck(const Admission& a) const {
-    Guard g(*this);
-    return currentLocked(a) && (_admitFp.has_media || _admitFp.has_size);
-}
-
 // J1 api (spec 4.2, 5.1, 5.6): one critical section. Validate, claim the seq,
 // insert the seen ID, install. A refusal changes nothing: no record, no seq, no
 // seen-ID entry.
-AcceptResult Machine::apiAccept(const ApiStart& s, bool machine_idle, Admission& out, Record* snapshot) {
+AcceptResult Machine::apiAccept(const SlotClaim& claim, const ApiStart& s, const LaunchSpec& launch, bool machine_idle, Admission& out,
+                                Record* snapshot) {
     out = Admission {};
     if (!machine_idle) {
         return AcceptResult::NotIdle;
     }
+    // The pin is the launch's own canonical path, on the SD card only (spec 2.7, 8.3).
+    const char* pin_path = launch.fs == LaunchFs::Sd ? launch.path : nullptr;
     // B1: on the complete path, outside the section. An overlong pin is covered by every
     // writer, as a possible alias is, and is never copied (final review, M).
-    const bool pinAll = overlong(s.pin_path) || pathHasTilde(s.pin_path);
+    const bool pinAll = overlong(pin_path) || pathHasTilde(pin_path);
+    // Ruling 8's key, parsed before the section, so the section only compares bytes.
+    uint8_t    idKey[16];
+    const bool hasKey = uuidKey(s.client_job_id, idKey);
     Guard      g(*this);
-    if (_uploadReserved) {
-        return AcceptResult::UploadReserved;  // spec 5.6
-    }
-    if ((_hasLive && !isTerminal(stateOf(_live))) || _teardown || _effectGate != 0 || _seq == kSeqMax) {
+    if (jobActiveLocked() || _seq == kSeqMax) {
         // Not in J1's From set, a control effect in flight (B2), or the seq is exhausted (final
         // review, M: it never wraps into a token issued earlier this boot): busy.
         return AcceptResult::NotIdle;
+    }
+    if (!slotHeldByLocked(claim.id())) {
+        return AcceptResult::NoSlot;  // spec 2.7 step 1: a start admits only under its own held claim
+    }
+    if (hasKey && seenAnyTagLocked(idKey)) {
+        // Spec 4.1, ruling 8: another install of this ID (a USB job, on the protocol task) came
+        // after the start's step 0. Nothing changes; handleJobs answers from the ID rows.
+        return AcceptResult::IdSeen;
+    }
+    if (launchChangedLocked(launch)) {
+        return AcceptResult::Changed;  // spec 2.7 step 3: what step 2 prepared no longer holds
     }
     // Spec 8.3, step 1 (cache validation): the handler validated the cache under its own lock.
     // An invalidation or a finished writer since then moved the epoch, so that proof is stale.
@@ -608,11 +637,11 @@ AcceptResult Machine::apiAccept(const ApiStart& s, bool machine_idle, Admission&
         return AcceptResult::MutationReserved;
     }
     // Step 2: no granted reservation covers the file. Step 3, below: install the pin.
-    if (onSdCard(s.pin_path)) {
+    if (onSdCard(pin_path)) {
         char pin[kMutationPathMax + 1];
         pin[0] = '\0';
         if (!pinAll) {
-            copyMutationPath(pin, s.pin_path);  // an all-covering pin is never compared by its text
+            copyMutationPath(pin, pin_path);  // an all-covering pin is never compared by its text
         }
         if (reservedCoversLocked(pin, pinAll)) {
             return AcceptResult::MutationReserved;
@@ -629,39 +658,70 @@ AcceptResult Machine::apiAccept(const ApiStart& s, bool machine_idle, Admission&
     }
     retireLive();
     ringInsert(r);
-    _seq     = r.seq;
-    _live    = r;
-    _hasLive = true;
-    _fileEnd = State::None;  // C1: a latched file end belongs to the record it was latched for
+    _seq          = r.seq;
+    _live         = r;
+    _hasLive      = true;
+    _fileEnd      = State::None;  // C1: a latched file end belongs to the record it was latched for
+    _operatorHold = false;        // ruling 12: an operator hold belongs to the record it was latched for
+    _unlockArmed  = false;        // the unlock belongs to the cancelled record, no longer the most recent
     Fingerprint fp;
-    fp.media_gen = s.media_gen;
-    fp.has_media = s.media_gen != kNoMediaGen && onSdCard(s.pin_path);
+    fp.media_gen = launch.media_gen;
+    fp.has_media = launch.fs == LaunchFs::Sd;
     fp.size      = s.size;
     fp.has_size  = true;
     out          = admitLocked(fp);
-    installPinLocked(s.pin_path, out, pinAll);
-    seenInsertLocked(r.client_job_id, r.sha256);  // the only insert (spec 4.2)
+    installPinLocked(pin_path, out, pinAll);
+    installLaunchLocked(out, launch);             // spec 2.7 step 3: the launch state, in the same section
+    convertSlotToJobLocked(out);                  // spec 2.7 step 3: the claim becomes job(handle)
+    seenInsertLocked(r.client_job_id, SeenTag::Api, r.sha256, r.seq);  // the API insert (spec 4.2); admitUsb has the USB one
     if (snapshot != nullptr) {
         *snapshot = _live;  // still in the admission section: the record as admitted
     }
     return AcceptResult::Accepted;
 }
 
-AdmitResult Machine::admit(Origin o, const char* path, bool machine_idle, Admission& out, uint32_t media_gen, const char* pin_path) {
+AdmitResult Machine::admit(const SlotClaim& claim, Origin o, const char* recordPath, bool machine_idle, Admission& out,
+                           const LaunchSpec& launch) {
+    if (o == Origin::Api || o == Origin::Usb) {
+        out = Admission {};
+        return AdmitResult::ApiOrigin;  // an origin with its own install: apiAccept, admitUsb
+    }
+    return admitBody(claim, o, nullptr, recordPath, machine_idle, out, launch);
+}
+
+AdmitResult Machine::admitUsb(const SlotClaim& claim, const UsbStart& u, const char* recordPath, bool machine_idle, Admission& out,
+                              const LaunchSpec& launch) {
+    return admitBody(claim, Origin::Usb, &u, recordPath, machine_idle, out, launch);
+}
+
+// admit's and admitUsb's one body: the refusals in order, then the install, in one section. `usb`
+// adds the USB record's fields and its seen-ID entry (ruling 10); K10: no row is re-checked here,
+// since the seen set changes only at an install, and an install needs the slot the rows claimed.
+AdmitResult Machine::admitBody(const SlotClaim& claim, Origin o, const UsbStart* usb, const char* recordPath, bool machine_idle,
+                               Admission& out, const LaunchSpec& launch) {
     out = Admission {};
-    if (o == Origin::Api) {
-        return AdmitResult::ApiOrigin;  // the API start is apiAccept only
+    if (usb != nullptr) {
+        // The USB install's seen-ID entry is its idempotency (ruling 7): a key that cannot be
+        // inserted is refused here, before the section, so no record is installed without one.
+        uint8_t key[16];
+        if (usb->digest == nullptr || !uuidKey(usb->client_job_id, key)) {
+            return AdmitResult::InvalidId;
+        }
     }
     if (!machine_idle) {
         return AdmitResult::MachineNotIdle;
     }
-    const bool pinAll = overlong(pin_path) || pathHasTilde(pin_path);  // B1 and final review M, as apiAccept
+    const char* pin_path = launch.fs == LaunchFs::Sd ? launch.path : nullptr;  // as apiAccept
+    const bool  pinAll   = overlong(pin_path) || pathHasTilde(pin_path);       // B1 and final review M, as apiAccept
     Guard      g(*this);
-    if (_uploadReserved) {
-        return AdmitResult::UploadReserved;
-    }
-    if ((_hasLive && !isTerminal(stateOf(_live))) || _teardown || _effectGate != 0 || _seq == kSeqMax) {
+    if (jobActiveLocked() || _seq == kSeqMax) {
         return AdmitResult::JobActive;  // includes an API start admitted and not yet executed, B2's gate, an exhausted seq
+    }
+    if (!slotHeldByLocked(claim.id())) {
+        return AdmitResult::NoSlot;  // spec 2.7 step 1, as apiAccept
+    }
+    if (launchChangedLocked(launch)) {
+        return AdmitResult::Changed;  // spec 2.7 step 3, as apiAccept
     }
     if (onSdCard(pin_path)) {  // spec 8.3, as apiAccept (no cache proof, so no epoch check)
         char pin[kMutationPathMax + 1];
@@ -675,25 +735,78 @@ AdmitResult Machine::admit(Origin o, const char* path, bool machine_idle, Admiss
     }
     Record r;
     beginRecord(r, o, _seq + 1);
-    r.path_truncated = copyCut(r.path, sizeof(r.path) - 1, path) ? 1 : 0;
-    retireLive();  // a finished API record keeps its ring slot, for replay (F0-05)
+    r.path_truncated = copyCut(r.path, sizeof(r.path) - 1, recordPath) ? 1 : 0;
+    if (usb != nullptr) {
+        // Spec 4.1: the client_job_id, the stat's size, sha256 null (has_sha256 stays 0). The record
+        // path is cut to 96 bytes; the full path is in the launch state.
+        copyCut(r.client_job_id, sizeof(r.client_job_id) - 1, usb->client_job_id);
+        r.size = usb->size;
+    }
+    retireLive();  // the finished record, of any origin, keeps its ring slot with its final state
+    ringInsert(r);  // spec 1.3 item 2: every job takes a ring slot, as apiAccept's
     _seq             = r.seq;
     _live            = r;
     _hasLive         = true;
     _fileEnd         = State::None;  // C1: a latched file end belongs to the record it was latched for
+    _operatorHold    = false;        // ruling 12, as apiAccept
+    _unlockArmed     = false;        // as apiAccept
     Fingerprint fp;
-    fp.media_gen = media_gen;
-    fp.has_media = false;  // spec 6.2: media_gen guards the upload cache; a non-API job checks currency only
+    fp.media_gen = launch.media_gen;
+    fp.has_media = launch.fs == LaunchFs::Sd;  // spec 2.7: every SD start is bound to the card step 2 read
     out          = admitLocked(fp);
     installPinLocked(pin_path, out, pinAll);
+    installLaunchLocked(out, launch);  // spec 2.7 step 3, as apiAccept
+    convertSlotToJobLocked(out);       // spec 2.7 step 3, as apiAccept
+    if (usb != nullptr) {
+        seenInsertLocked(r.client_job_id, SeenTag::Usb, usb->digest, r.seq);  // the USB insert (ruling 7)
+    }
     return AdmitResult::Admitted;
 }
 
-void Machine::onHomingStarted() {
-    Guard g(*this);
-    if (_hasLive && stateOf(_live) == State::Accepted) {
-        _live.state = static_cast<int8_t>(State::Homing);
+// Spec 4.1 rows 1b-1g and the claim, in one section (K10). Row 1a (the parse) is the caller's; the
+// key is parsed before the section, so the section only compares bytes and installs the claim.
+UsbRow Machine::usbStartRows(const UsbStartQuery& q, const SlotWho& who, bool machine_idle, uint32_t& claimId) {
+    claimId = 0;
+    uint8_t id[16];
+    if (q.digest == nullptr || !uuidKey(q.client_job_id, id)) {
+        return UsbRow::Malformed;
     }
+    Guard g(*this);
+    if (q.boot_id != _bootId) {
+        return UsbRow::BootChanged;  // 1b: the baseline is from an earlier power-on
+    }
+    if (q.seq > _seq) {
+        return UsbRow::BaselineAhead;  // 1c: a seq this power-on never issued
+    }
+    switch (seenLookupLocked(id, SeenTag::Usb, q.digest)) {
+        case Seen::SameDigest:
+            return UsbRow::Replay;  // 1d: a re-send of the stored line, in any state of its job
+        case Seen::OtherDigest:
+        case Seen::OtherOrigin:
+            return UsbRow::IdConflict;  // 1e: another path, or an API job's ID
+        case Seen::Unknown:
+            break;
+    }
+    if (_forgottenThrough > q.seq) {
+        return UsbRow::HistoryUnavailable;  // 1f: an ID admitted since the baseline may have been forgotten
+    }
+    // 1g: claimSlot's refusals, and admit's busy ones (jobActiveLocked is defence in depth: a live
+    // job, a teardown or an effect gate always has its Job owner holding the slot).
+    if (!machine_idle || jobActiveLocked() || _seq == kSeqMax || !claimableLocked(who)) {
+        return UsbRow::Busy;
+    }
+    claimId = installSlotLocked(who, SlotLabel::Prep);
+    return UsbRow::Claimed;
+}
+
+// J2 (ruling 14): only the launch taken for homing (AwaitingHome) moves its own record.
+bool Machine::onHomingStarted(const Admission& a) {
+    Guard g(*this);
+    if (_launch.phase == LaunchPhase::AwaitingHome && launchIsLocked(a) && currentLocked(a) && inState(_live, State::Accepted)) {
+        _live.state = static_cast<int8_t>(State::Homing);
+        return true;
+    }
+    return false;
 }
 
 // J3. Only the current admission's open counts (spec 5.1): a stale or foreign
@@ -712,6 +825,7 @@ bool Machine::onFileOpened(const Admission& a) {
     _teardown        = true;
     _teardownAdm     = a;
     _pinSet          = false;  // spec 8.3: the pin is held until execute has opened the file
+    clearLiveLaunchLocked();   // ruling 13: the open consumed the launch
     return true;
 }
 
@@ -725,12 +839,15 @@ bool Machine::onFileOpened(const Admission& a) {
 //   - A reset ran since the open (the admission is no longer current) and the
 //     record is still non-terminal: its stopJob missed the file (the file was
 //     already deregistered for deletion). Classified as stopJob would have (J16-J18).
-//   - Running: a file end that never reached the record. The latched outcome if
-//     any, else truncated (the file closed with no end of file the record saw).
+//   - Running with a latched file-end outcome: stays Running (spec 9.5): the machine
+//     may still be running the final moves; takeFinish writes the outcome at the drain.
+//   - Running without one: a file end that never reached the record; truncated (the
+//     file closed with no end of file the record saw).
 //   - Cancelling: the cancel's reset has nothing left to end; cancelled (J16).
 //   - Paused / AwaitingOperator: the machine is still in Hold. The record stays
-//     held; with no outcome latched yet, truncated is latched, so the resume ends
-//     it. A cancel ends it at once and a reset ends it (no teardown pending).
+//     held; with no outcome latched yet, truncated is latched, so the resume and
+//     then the finish end it. A cancel ends it at once and a reset ends it (no
+//     teardown pending).
 void Machine::onFileClosed(const Admission& a) {
     Guard g(*this);
     if (!_teardown || a.gen == 0 || a.gen != _teardownAdm.gen || a.seq != _teardownAdm.seq) {
@@ -747,7 +864,9 @@ void Machine::onFileClosed(const Admission& a) {
     }
     switch (stateOf(_live)) {
         case State::Running:
-            endRecord(_live, _fileEnd != State::None ? _fileEnd : State::Truncated, now());
+            if (_fileEnd == State::None) {
+                endRecord(_live, State::Truncated, now());
+            }
             break;
         case State::Cancelling:
             _live.alarm = _live.pending_alarm;  // J16, informational
@@ -767,25 +886,6 @@ void Machine::onFileClosed(const Admission& a) {
 bool Machine::teardownPending() const {
     Guard g(*this);
     return _teardown;
-}
-
-bool Machine::reserveUpload() {
-    Guard g(*this);
-    if (_uploadReserved || _teardown || (_hasLive && !isTerminal(stateOf(_live)))) {
-        return false;
-    }
-    _uploadReserved = true;
-    return true;
-}
-
-void Machine::releaseUpload() {
-    Guard g(*this);
-    _uploadReserved = false;
-}
-
-bool Machine::uploadReserved() const {
-    Guard g(*this);
-    return _uploadReserved;
 }
 
 // Control slots (spec 5.3). The wifi task claims and releases, the protocol
@@ -1080,9 +1180,21 @@ bool Machine::mutationWouldConflict(const MutationPaths& in) const {
 // state, so no launch queued before the reset can open a file.
 void Machine::onReset() {
     Guard g(*this);
+    ++_resetEpoch;               // spec 2.7: a start claimed before this reset is refused at its install
     bumpAdmitGenLocked();        // also retires the path pin (pinActiveLocked)
     releaseAllControlsLocked();  // a control queued before the reset finds its slot free
+    if (_effectGate == 0) {
+        // Not an API cancel's own reset (that one holds its gate until here). An Alarm the machine
+        // enters after this reset without onAlarm (a limit engaged at the loop's entry, Sleep then a
+        // reset) is not the cancel's, so the next API start must not clear it.
+        _unlockArmed = false;
+    }
     _effectGate = 0;             // B2: no control effect survives a reset (the handler's later clear is a no-op)
+    // K4: nothing launches after a reset. The path, the removed mark and the generation stay for
+    // the rollback at release.
+    setLaunchPhaseLocked(LaunchPhase::None);
+    _fileEnd = State::None;  // spec 9.5: a reset before the finish leaves no mark
+    _operatorHold = false;   // ruling 12, defence in depth: a reset ends every hold
     // Mutation reservations are NOT released (spec 8.3, rulings item 2): each belongs to a writer
     // on another task that is still mid-write after a Ctrl-X and releases it itself.
     if (!_hasLive || isTerminal(stateOf(_live))) {
@@ -1103,21 +1215,20 @@ void Machine::onReset() {
     }
 }
 
-// J9-J11 from Running. C1: from Paused or AwaitingOperator (a hold settled between
-// the last line's ack and the poller's end of file) the same outcome is latched
-// beside the record, which stays held so the API can still resume it and the wire
-// keeps saying paused / awaiting_operator while the machine is in Hold; the resume
-// (J14) applies it. The first outcome latched for the record stands.
+// J9-J11, latched (spec 9.5). The end of the file is not the end of the job: the
+// planner may still hold its final moves. From Running, Paused or AwaitingOperator
+// (a hold settled between the last line's ack and the poller's end of file) the
+// outcome is latched beside the record, which keeps its state: running while the
+// machine runs out the moves, paused / awaiting_operator while it is in Hold, so the
+// API can still pause, resume or cancel it. takeFinish writes it at the drain. The
+// first outcome latched for the record stands.
 void Machine::onFileEnd(bool saw_program_end, bool ended_midline) {
     Guard g(*this);
     if (!_hasLive) {
         return;
     }
-    const State to = fileEndOutcome(saw_program_end, ended_midline);
-    if (inState(_live, State::Running)) {
-        endRecord(_live, to, now());
-    } else if (inState(_live, State::Paused, State::AwaitingOperator) && _fileEnd == State::None) {
-        _fileEnd = to;
+    if (inState(_live, State::Running, State::Paused, State::AwaitingOperator) && _fileEnd == State::None) {
+        _fileEnd = fileEndOutcome(saw_program_end, ended_midline);
     }
 }
 
@@ -1140,6 +1251,7 @@ void Machine::immediateOpenFailedLocked() {
     }
     _live.error_code = static_cast<int8_t>(ErrCode::OpenFailed);
     endRecord(_live, State::OpenFailed, now());
+    clearLiveLaunchLocked();  // ruling 13
 }
 
 bool Machine::onImmediateOpenFailed(const Admission& a) {
@@ -1151,17 +1263,6 @@ bool Machine::onImmediateOpenFailed(const Admission& a) {
     return true;
 }
 
-// J4a: runFile returned an error before homing or open (API records only).
-void Machine::onRunFileError(int32_t fw_error) {
-    Guard g(*this);
-    if (!_hasLive || !inState(_live, State::Accepted) || static_cast<Origin>(_live.origin) != Origin::Api) {
-        return;
-    }
-    _live.error_code = static_cast<int8_t>(ErrCode::OpenFailed);
-    _live.fw_error   = fw_error;
-    endRecord(_live, State::OpenFailed, now());
-}
-
 // J5: the open after homing failed; J19 while cancelling.
 void Machine::openAfterHomingFailedLocked() {
     if (!_hasLive) {
@@ -1170,8 +1271,10 @@ void Machine::openAfterHomingFailedLocked() {
     if (inState(_live, State::Homing)) {
         _live.error_code = static_cast<int8_t>(ErrCode::OpenFailedAfterHoming);
         endRecord(_live, State::OpenFailed, now());
+        clearLiveLaunchLocked();  // ruling 13
     } else if (inState(_live, State::Cancelling)) {
         endRecord(_live, State::Cancelled, now());  // J19
+        clearLiveLaunchLocked();
     }
 }
 
@@ -1188,21 +1291,26 @@ bool Machine::onOpenAfterHomingFailed(const Admission& a) {
 // A reset during homing (HomingFailReset) is not a homing failure (spec 7):
 // Homing::fail reaches here from the rtReset branch before protocol_reset, whose
 // onAlarm (J19a) and onReset then end the record cancelled. So it is left alone.
-void Machine::onHomingFailed(int32_t alarm) {
+// Ruling 13: the record's launch (AwaitingHome) is dropped in the same section.
+bool Machine::onHomingFailed(int32_t alarm) {
     if (alarm == kAlarmHomingFailReset) {
-        return;
+        return false;
     }
     Guard g(*this);
     if (!_hasLive) {
-        return;
+        return false;
     }
     if (inState(_live, State::Homing)) {
         _live.error_code = static_cast<int8_t>(ErrCode::HomingFailed);
         _live.alarm      = alarm;
         endRecord(_live, State::HomingFailed, now());
-    } else if (inState(_live, State::Cancelling)) {
-        endRecord(_live, State::Cancelled, now());  // J19
+        return clearLiveLaunchLocked();
     }
+    if (inState(_live, State::Cancelling)) {
+        endRecord(_live, State::Cancelled, now());  // J19
+        return clearLiveLaunchLocked();
+    }
+    return false;
 }
 
 // J7: a line error from InputFile::ack. error.code stays null; the encoder
@@ -1228,15 +1336,16 @@ void Machine::onReadError(int32_t fw_error) {
     endRecord(_live, State::Failed, now());
 }
 
-// J12: the hold settled. api_resumable is copied from the request flag, which
-// is then cleared.
+// J12: the hold settled. api_resumable is set only when the API alone asked for it: the request
+// flag, unless an operator hold was latched for this hold (ruling 12). The request is then
+// cleared; the latch stays until J14.
 void Machine::onHoldSettled() {
     Guard g(*this);
     if (!_hasLive || !inState(_live, State::Running)) {
         return;
     }
     _live.state               = static_cast<int8_t>(State::Paused);
-    _live.api_resumable       = _live.api_pause_requested;
+    _live.api_resumable       = _live.api_pause_requested && !_operatorHold;
     _live.api_pause_requested = 0;
 }
 
@@ -1251,32 +1360,86 @@ void Machine::onPauseInstruction(const char* text) {
     _live.api_resumable = 0;
 }
 
-// J14: resumed. pause becomes null and a pending API request is dropped.
-// C1: with a file-end outcome latched (the file ended during the hold), the resume
-// ends the record with it: there is no file left whose events could end a Running
-// record. The machine may still be running the last planner blocks; admit and
-// apiAccept still refuse until the machine is Idle (their machine_idle check).
+// J14: resumed. pause becomes null and a pending API request is dropped. A file-end
+// outcome latched during the hold is kept (spec 9.5): the machine runs out the rest
+// of the moves with the record running, and takeFinish ends it at the drain.
+// Ruling 12: on any live non-terminal record, before the state guard, the operator-hold latch and
+// the request are cleared, so a resume that finds the record already running (an unpark after a
+// hold requested during parking) still ends that hold's latch and request.
 void Machine::onResumed() {
     Guard g(*this);
+    if (_hasLive && !isTerminal(stateOf(_live))) {
+        _operatorHold             = false;
+        _live.api_pause_requested = 0;
+    }
     if (!_hasLive || !inState(_live, State::Paused, State::AwaitingOperator)) {
         return;
     }
     _live.instruction[0]      = '\0';
     _live.api_resumable       = 0;
     _live.api_pause_requested = 0;
-    if (_fileEnd != State::None) {
-        endRecord(_live, _fileEnd, now());
+    _live.state               = static_cast<int8_t>(State::Running);
+}
+
+// Ruling 12: an operator joined or asked for a hold (a sync feed hold, the safety door, an M0, the
+// OLED button's parking deferral). The latch keeps J12 from making the hold API-resumable even when
+// an API pause joins it; a hold already settled stops being API-resumable, because the operator
+// has joined it.
+void Machine::onOperatorHoldRequested() {
+    Guard g(*this);
+    if (!_hasLive || isTerminal(stateOf(_live))) {
         return;
     }
-    _live.state = static_cast<int8_t>(State::Running);
+    _operatorHold = true;
+    if (inState(_live, State::Paused)) {
+        _live.api_resumable = 0;
+    }
+}
+
+// Ruling 12: protocol_do_feedhold returned without holding. The request of its own kind is
+// dropped, so no later hold inherits it: a sync request's latch, an unsynced (API) request's flag.
+void Machine::onFeedholdIgnored(bool sync) {
+    Guard g(*this);
+    if (!_hasLive || isTerminal(stateOf(_live))) {
+        return;
+    }
+    if (sync) {
+        _operatorHold = false;
+    } else {
+        _live.api_pause_requested = 0;
+    }
+}
+
+void Machine::onAlarmEnteredDirectly() {
+    Guard g(*this);
+    _unlockArmed = false;
+}
+
+bool Machine::operatorHoldLatched() const {
+    Guard g(*this);
+    return _operatorHold;
 }
 
 // J17a at protocol_do_alarm, plus J19a (a reset during homing, ledger B5).
+// Returns true when J19a ended the live record, whatever its origin (spec 3.1);
+// no firmware caller reads it.
 // pending_alarm is noted on the live non-terminal record only: a finished
 // record is never changed by a later alarm, and J1 clears it for the next job.
 bool Machine::onAlarm(int32_t alarm, bool input_file_registered) {
     Guard g(*this);
     if (!_hasLive || isTerminal(stateOf(_live))) {
+        if (_effectGate == 0) {
+            // Nothing live and no control in flight: this alarm is not an API cancel's own (a jog
+            // into a limit, a failed bare $H, a Ctrl-X during a jog). The next API start must not
+            // clear it.
+            _unlockArmed = false;
+        } else if (_hasLive && inState(_live, State::Cancelled) &&
+                   static_cast<CancelOrigin>(_live.cancel_origin) == CancelOrigin::Api && _live.alarm == kAlarmNone) {
+            // An API cancel in the final moves ended the record at once (C1) and its reset is still
+            // in flight (the gate stands until onReset): this is that reset's alarm, the one J16
+            // would have noted on a record that was still cancelling.
+            _live.alarm = alarm;
+        }
         return false;
     }
     _live.pending_alarm = alarm;  // J17a
@@ -1288,7 +1451,8 @@ bool Machine::onAlarm(int32_t alarm, bool input_file_registered) {
     _live.alarm         = alarm;
     _live.cancel_origin = static_cast<int8_t>(inState(_live, State::Cancelling) ? CancelOrigin::Api : CancelOrigin::Machine);
     endRecord(_live, State::Cancelled, now());
-    return static_cast<Origin>(_live.origin) == Origin::Api;  // the caller clears PendingFileRun
+    clearLiveLaunchLocked();  // ruling 13, any origin
+    return true;              // any origin (spec 3.1); the launch is already dropped above
 }
 
 // J16-J18 at InputFile::stopJob, classified by pending_alarm (ledger B5).
@@ -1298,6 +1462,7 @@ void Machine::onStopJob() {
 }
 
 void Machine::stopJobLocked() {
+    _fileEnd = State::None;  // spec 9.5: a stopped job is never finished with its file's outcome
     if (!_hasLive) {
         return;
     }
@@ -1313,6 +1478,64 @@ void Machine::stopJobLocked() {
             _live.alarm      = _live.pending_alarm;
             endRecord(_live, State::Failed, now());
         }
+    }
+}
+
+// The finish (spec 9.5, 2.3, K6; rulings 3 and 6). One section, no I/O: the ticket is a
+// copy, and the protocol loop renames the mark after the section (the record lock is a leaf).
+// A file job's end is latched at the end of its file and written here once the machine has
+// run out the moves: Idle with the planner and the event queue empty, the file closed (FatFs
+// must not rename an open file) and no control effect in flight (a queued pause or cancel
+// decides first). Quiet Alarm or ConfigAlarm ends a latched job (K6) or a job whose homing
+// ended in Alarm without Homing::fail (ruling 6), with no mark. CheckMode is quiet for the
+// slot's release but is not a finish state.
+FinishTake Machine::takeFinish(const SlotQuiet& q, bool marking, FinishTicket& out) {
+    Guard g(*this);
+    if (!_hasLive || _teardown || _effectGate != 0 || !q.plannerEmpty || !q.eventsEmpty) {
+        return FinishTake::None;
+    }
+    const bool idle    = q.state == ::State::Idle;
+    const bool inAlarm = q.state == ::State::Alarm || q.state == ::State::ConfigAlarm;
+    const bool latched = _fileEnd != State::None && inState(_live, State::Running, State::Paused, State::AwaitingOperator);
+    // The launch state of the live record (by seq), kept until the slot's release.
+    const bool ownLaunch    = _launch.handle.gen != 0 && _launch.handle.seq == _live.seq;
+    const bool homingLaunch = ownLaunch && _launch.phase == LaunchPhase::AwaitingHome && inState(_live, State::Homing);
+    FinishTake take = FinishTake::None;
+    if (idle && latched && inState(_live, State::Running)) {
+        endRecord(_live, _fileEnd, now());
+        _fileEnd = State::None;
+        take     = FinishTake::Finished;
+    } else if (inAlarm && latched) {
+        stopJobLocked();  // J17 (failed, the alarm) or J18 (cancelled) by pending_alarm; clears the latch
+        take = FinishTake::AlarmEnded;
+    } else if (inAlarm && homingLaunch) {
+        _live.error_code = static_cast<int8_t>(ErrCode::HomingFailed);
+        _live.alarm      = _live.pending_alarm;
+        endRecord(_live, State::HomingFailed, now());
+        clearLiveLaunchLocked();  // ruling 13: the launch is dropped with it; its mark is put back at release
+        take = FinishTake::AlarmEnded;
+    } else {
+        return FinishTake::None;
+    }
+    const State outcome = stateOf(_live);
+    out.handle          = ownLaunch ? _launch.handle : Admission {};
+    out.outcome         = outcome;
+    if (ownLaunch) {
+        std::memcpy(&out.spec, &_launch.spec, sizeof(out.spec));
+    } else {
+        std::memset(&out.spec, 0, sizeof(out.spec));  // finding 6: no launch state, no path, no mark
+    }
+    out.mark = take == FinishTake::Finished && marking && ownLaunch && _launch.spec.fs == LaunchFs::Sd &&
+               (outcome == State::Succeeded || outcome == State::SucceededNoMarker);
+    return take;
+}
+
+void Machine::setLaunchHandleForTest(const Admission& h) {
+    Guard g(*this);
+    if (h.gen == 0) {
+        clearLaunchLocked();
+    } else {
+        _launch.handle = h;
     }
 }
 
@@ -1339,6 +1562,11 @@ bool Machine::controlEffectInFlight() const {
 bool Machine::confirmControlEffect(uint32_t gate, const char* token, State expected) const {
     Guard g(*this);
     return gate != 0 && _effectGate == gate && liveTokenLocked(token) && stateOf(_live) == expected;
+}
+
+bool Machine::confirmResume(const char* token) const {
+    Guard g(*this);
+    return liveTokenLocked(token) && inState(_live, State::Paused) && _live.api_resumable != 0 && !_operatorHold;
 }
 
 void Machine::endControlEffect(uint32_t gate) {
@@ -1368,9 +1596,12 @@ CancelAction Machine::apiCancel(const char* token, uint32_t& gate) {
     bool fileGone = !_teardown && inState(_live, State::Running, State::Paused, State::AwaitingOperator);
     _live.state         = static_cast<int8_t>(State::Cancelling);  // J15
     _live.cancel_origin = static_cast<int8_t>(CancelOrigin::Api);
+    _unlockArmed        = true;  // unlockEligible still decides on the record this cancel ends
+    _fileEnd            = State::None;  // spec 9.5: a cancelled job is never finished with its file's outcome
     gate = setEffectGateLocked();  // B2: until the handler's effect ran or was skipped (a Reset: until onReset)
     if (fromAccepted) {
         endRecord(_live, State::Cancelled, now());  // J15a
+        clearLiveLaunchLocked();                     // ruling 13: the launch is dropped with it
         return CancelAction::ClearPendingRun;
     }
     if (fileGone) {
@@ -1402,11 +1633,40 @@ bool Machine::current(Record& out) const {
     return false;  // RAM only: a ring entry exists only after a live record
 }
 
+bool Machine::current(Record& out, bool& unlockArmed) const {
+    Guard g(*this);
+    unlockArmed = _unlockArmed;
+    if (_hasLive) {
+        std::memcpy(&out, &_live, sizeof(Record));
+        return true;
+    }
+    return false;
+}
+
 bool Machine::findByClientJobId(const char* id, Record& out) const {
     if (id == nullptr || id[0] == '\0') {
         return false;
     }
     Guard g(*this);
+    return findByClientJobIdLocked(id, out);
+}
+
+IdLookup Machine::lookupClientJobId(const char* id, Record& out) const {
+    IdLookup l;
+    if (id == nullptr || id[0] == '\0') {
+        return l;
+    }
+    uint8_t              key[16];
+    const bool           hasKey       = uuidKey(id, key);  // parsed before the section
+    static const uint8_t kNoDigest[8] = {};
+    Guard                g(*this);
+    l.found     = findByClientJobIdLocked(id, out);
+    l.seen      = hasKey ? seenLookupLocked(key, SeenTag::Api, kNoDigest) : Seen::Unknown;
+    l.saturated = _idsSaturated;
+    return l;
+}
+
+bool Machine::findByClientJobIdLocked(const char* id, Record& out) const {
     if (_hasLive && stateOf(_live) != State::None && std::strcmp(_live.client_job_id, id) == 0) {
         std::memcpy(&out, &_live, sizeof(Record));
         return true;
@@ -1421,23 +1681,27 @@ bool Machine::findByClientJobId(const char* id, Record& out) const {
     return false;
 }
 
-bool Machine::findByToken(const char* token, Record& out) const {
-    if (token == nullptr || token[0] == '\0') {
-        return false;
+SeqFind Machine::findBySeq(uint64_t boot_id, uint32_t seq, Record& out) const {
+    Guard g(*this);  // ruling 4: the boot id, the newest seq, the live record and the ring together
+    if (boot_id != _bootId) {
+        return SeqFind::OtherBoot;  // ruling 3: before the seq, so a foreign token never reads a record here
     }
-    Guard g(*this);
-    if (_hasLive && std::strcmp(_live.token, token) == 0) {
+    if (seq == 0 || seq > _seq) {
+        return SeqFind::NotIssued;
+    }
+    // The live record first: its ring slot holds a stale copy with the same seq, never read.
+    if (_hasLive && _live.seq == seq) {
         std::memcpy(&out, &_live, sizeof(Record));
-        return true;
+        return SeqFind::Found;
     }
+    // By field, newest first. No index arithmetic: init(.., last_seq) issues seqs the ring never held.
     for (size_t i = _ringCount; i-- > 0;) {
-        const Record& r = ringAt(i);
-        if (std::strcmp(r.token, token) == 0) {
-            std::memcpy(&out, &r, sizeof(Record));
-            return true;
+        if (_ring[i].seq == seq) {
+            std::memcpy(&out, &_ring[i], sizeof(Record));
+            return SeqFind::Found;
         }
     }
-    return false;
+    return SeqFind::Evicted;
 }
 
 State Machine::latchedFileEnd() const {
@@ -1468,5 +1732,402 @@ void boot() {
     g_machine.init(nullptr, 0x0000000000000001ULL);
 }
 #endif
+
+// The operation slot (spec 2.1-2.3). Every member is one critical section with no allocation,
+// logging or blocking.
+const char* slotOwnerName(SlotOwner o) {
+    switch (o) {
+        case SlotOwner::Free:
+            return "free";
+        case SlotOwner::Job:
+            return "job";
+        case SlotOwner::Channel:
+            return "channel";
+        case SlotOwner::Request:
+            return "request";
+        case SlotOwner::Menu:
+            return "menu";
+        case SlotOwner::Card:
+            return "card";
+        case SlotOwner::Startup:
+            return "startup";
+    }
+    return "";
+}
+
+const char* slotLabelName(SlotLabel l) {
+    switch (l) {
+        case SlotLabel::None:
+            return "";
+        case SlotLabel::Setting:
+            return "setting";
+        case SlotLabel::Gcode:
+            return "gcode";
+        case SlotLabel::File:
+            return "file";
+        case SlotLabel::Upload:
+            return "upload";
+        case SlotLabel::Pairing:
+            return "pairing";
+        case SlotLabel::Menu:
+            return "menu";
+        case SlotLabel::Prep:
+            return "prep";
+        case SlotLabel::Macro:
+            return "macro";
+        case SlotLabel::WifiSetup:
+            return "wifi_setup";
+        case SlotLabel::Startup:
+            return "startup";
+    }
+    return "";
+}
+
+bool slotStateQuiet(::State s) {
+    return s == ::State::Idle || s == ::State::Alarm || s == ::State::ConfigAlarm || s == ::State::CheckMode;
+}
+
+uint32_t Machine::nextSlotIdLocked() {
+    if (++_slotIdGen == 0) {
+        _slotIdGen = 1;
+    }
+    return _slotIdGen;
+}
+
+uint32_t Machine::installSlotLocked(const SlotWho& who, SlotLabel label) {
+    _slot.owner   = who.owner;
+    _slot.channel = who.owner == SlotOwner::Channel ? who.channel : nullptr;
+    _slot.gen     = who.owner == SlotOwner::Channel ? who.gen : 0;
+    _slot.label   = label;
+    _slot.done    = false;
+    _slot.id      = nextSlotIdLocked();
+    _slot.epoch   = _resetEpoch;  // spec 2.7 step 1: with the claim, the start records the reset epoch
+    _slot.jobAdm  = Admission {};
+    return _slot.id;
+}
+
+bool Machine::slotHeldByLocked(uint32_t id) const {
+    return id != 0 && _slot.owner != SlotOwner::Free && _slot.id == id;
+}
+
+bool Machine::jobActiveLocked() const {
+    return (_hasLive && !isTerminal(stateOf(_live))) || _teardown || _effectGate != 0;
+}
+
+bool Machine::launchChangedLocked(const LaunchSpec& launch) const {
+    if (_slot.epoch != _resetEpoch || _rebootPending) {
+        return true;
+    }
+    return launch.fs == LaunchFs::Sd && (MediaGen::blind() || MediaGen::current() != launch.media_gen);
+}
+
+void Machine::installLaunchLocked(const Admission& a, const LaunchSpec& launch) {
+    std::memcpy(&_launch.spec, &launch, sizeof(_launch.spec));
+    _launch.handle        = a;
+    _launch.plottingBegan = false;
+    setLaunchPhaseLocked(LaunchPhase::Ready);
+}
+
+void Machine::clearLaunchLocked() {
+    std::memset(&_launch.spec, 0, sizeof(_launch.spec));  // empty path, LocalFs, no mark, kNoMediaGen
+    _launch.handle        = Admission {};
+    _launch.plottingBegan = false;
+    setLaunchPhaseLocked(LaunchPhase::None);
+}
+
+uint32_t Machine::resetEpoch() const {
+    Guard g(*this);
+    return _resetEpoch;
+}
+
+LaunchView Machine::launchView() const {
+    Guard g(*this);
+    return _launch;
+}
+
+void Machine::setLaunchPhaseLocked(LaunchPhase p) {
+    _launch.phase = p;
+    _launchReady.store(p == LaunchPhase::Ready || p == LaunchPhase::OpenAfterHome, std::memory_order_relaxed);
+}
+
+bool Machine::launchIsLocked(const Admission& a) const {
+    return a.gen != 0 && _launch.handle.gen == a.gen && _launch.handle.seq == a.seq;
+}
+
+bool Machine::clearLiveLaunchLocked() {
+    if (_launch.phase == LaunchPhase::None || !_hasLive || _launch.handle.gen == 0 || _launch.handle.seq != _live.seq) {
+        return false;
+    }
+    setLaunchPhaseLocked(LaunchPhase::None);
+    return true;
+}
+
+static void copyTicket(LaunchTicket& out, const LaunchView& v) {
+    out.handle = v.handle;
+    std::memcpy(&out.spec, &v.spec, sizeof(out.spec));
+}
+
+LaunchTake Machine::takeLaunch(bool wantHome, bool idle, LaunchTicket& out) {
+    Guard g(*this);
+    if (_launch.phase != LaunchPhase::Ready) {
+        return LaunchTake::None;  // AwaitingHome waits for homing's end; OpenAfterHome is takeOpenAfterHome's
+    }
+    if (!currentLocked(_launch.handle) || !inState(_live, State::Accepted)) {
+        setLaunchPhaseLocked(LaunchPhase::None);
+        return LaunchTake::Dropped;
+    }
+    copyTicket(out, _launch);
+    if (!idle) {
+        immediateOpenFailedLocked();  // ruling 18: J4, which also clears the phase
+        setLaunchPhaseLocked(LaunchPhase::None);
+        return LaunchTake::Abandoned;
+    }
+    if (wantHome && _launch.spec.fs == LaunchFs::Sd) {
+        setLaunchPhaseLocked(LaunchPhase::AwaitingHome);
+        return LaunchTake::Home;
+    }
+    setLaunchPhaseLocked(LaunchPhase::None);
+    return LaunchTake::Open;
+}
+
+bool Machine::onHomingDone() {
+    Guard g(*this);
+    if (_launch.phase != LaunchPhase::AwaitingHome || !currentLocked(_launch.handle) || !inState(_live, State::Homing)) {
+        return false;
+    }
+    setLaunchPhaseLocked(LaunchPhase::OpenAfterHome);
+    return true;
+}
+
+LaunchTake Machine::takeOpenAfterHome(bool idle, LaunchTicket& out) {
+    Guard g(*this);
+    if (_launch.phase != LaunchPhase::OpenAfterHome) {
+        return LaunchTake::None;
+    }
+    if (!currentLocked(_launch.handle) || !inState(_live, State::Homing)) {
+        setLaunchPhaseLocked(LaunchPhase::None);
+        return LaunchTake::Dropped;
+    }
+    copyTicket(out, _launch);
+    if (!idle) {
+        openAfterHomingFailedLocked();  // J5, which also clears the phase
+        setLaunchPhaseLocked(LaunchPhase::None);
+        return LaunchTake::Abandoned;
+    }
+    setLaunchPhaseLocked(LaunchPhase::None);
+    return LaunchTake::Open;
+}
+
+bool Machine::dropAwaitingHome(const Admission& a) {
+    Guard g(*this);
+    if (_launch.phase != LaunchPhase::AwaitingHome || !launchIsLocked(a)) {
+        return false;
+    }
+    setLaunchPhaseLocked(LaunchPhase::None);
+    return true;
+}
+
+void Machine::dropLaunch(const Admission& a) noexcept {
+    Guard g(*this);
+    if (launchIsLocked(a)) {
+        setLaunchPhaseLocked(LaunchPhase::None);
+    }
+}
+
+void Machine::notePlottingBegan(const Admission& a) {
+    Guard g(*this);
+    if (launchIsLocked(a)) {
+        _launch.plottingBegan = true;
+        _launch.spec.removed  = RemovedMark::None;  // nothing is put back once a line ran
+    }
+}
+
+bool Machine::rollbackPendingLocked(const SlotCandidate& c) const {
+    return c.id != 0 && _slot.owner == SlotOwner::Job && _slot.id == c.id && _slot.arm == c.arm && launchIsLocked(_slot.jobAdm) &&
+           _launch.spec.removed != RemovedMark::None && !_launch.plottingBegan && _launch.phase == LaunchPhase::None;
+}
+
+bool Machine::rollbackPending(const SlotCandidate& c) const {
+    Guard g(*this);
+    return rollbackPendingLocked(c);
+}
+
+bool Machine::takeRollback(const SlotCandidate& c, LaunchSpec& out) {
+    Guard g(*this);
+    if (!rollbackPendingLocked(c)) {
+        return false;
+    }
+    std::memcpy(&out, &_launch.spec, sizeof(out));
+    _launch.spec.removed = RemovedMark::None;  // taken once
+    return true;
+}
+
+void Machine::convertSlotToJobLocked(const Admission& a) {
+    _slot.owner   = SlotOwner::Job;
+    _slot.channel = nullptr;
+    _slot.gen     = 0;
+    _slot.label   = SlotLabel::Prep;
+    _slot.done    = false;
+    _slot.id      = nextSlotIdLocked();
+    _slot.jobAdm  = a;
+}
+
+bool Machine::claimableLocked(const SlotWho& who) const {
+    return who.owner != SlotOwner::Free && who.owner != SlotOwner::Job && _slot.owner == SlotOwner::Free && !_startupPending &&
+           !_rebootPending;
+}
+
+uint32_t Machine::claimSlot(const SlotWho& who, SlotLabel label) {
+    Guard g(*this);
+    if (!claimableLocked(who)) {
+        return 0;
+    }
+    return installSlotLocked(who, label);
+}
+
+uint32_t Machine::claimForLine(const SlotWho& who, SlotLabel label) {
+    Guard g(*this);
+    // Rule 4's renewal: the channel's own G-code line after its own G-code lines.
+    if (who.owner == SlotOwner::Channel && _slot.owner == SlotOwner::Channel && _slot.channel == who.channel &&
+        _slot.gen == who.gen && _slot.label == SlotLabel::Gcode && label == SlotLabel::Gcode && !_rebootPending) {
+        _slot.done = false;
+        ++_slot.arm;  // F3: a release candidate taken before this renewal is stale
+        return _slot.id;
+    }
+    if (!claimableLocked(who)) {
+        return 0;
+    }
+    return installSlotLocked(who, label);
+}
+
+bool Machine::slotHeldBy(uint32_t id) const {
+    Guard g(*this);
+    return slotHeldByLocked(id);
+}
+
+void Machine::slotDone(uint32_t id) {
+    Guard g(*this);
+    if (slotHeldByLocked(id) && _slot.owner != SlotOwner::Job) {
+        _slot.done = true;
+    }
+}
+
+bool Machine::relabelSlot(uint32_t id, SlotLabel label) {
+    Guard g(*this);
+    if (!slotHeldByLocked(id)) {
+        return false;
+    }
+    _slot.label = label;
+    return true;
+}
+
+bool Machine::slotOwnedBy(const SlotWho& who) const {
+    Guard g(*this);
+    return _slot.owner != SlotOwner::Free && _slot.owner == who.owner && _slot.channel == who.channel && _slot.gen == who.gen;
+}
+
+bool Machine::slotOwnedByJob(const Admission& a) const {
+    Guard g(*this);
+    return _slot.owner == SlotOwner::Job && a.gen != 0 && _slot.jobAdm.gen == a.gen && _slot.jobAdm.seq == a.seq;
+}
+
+void Machine::slotChannelRetired(const void* ch, uint32_t gen) {
+    Guard g(*this);
+    if (_slot.owner == SlotOwner::Channel && _slot.channel == ch && _slot.gen == gen) {
+        _slot.done = true;
+    }
+}
+
+bool Machine::slotHeld() const {
+    Guard g(*this);
+    return _slot.owner != SlotOwner::Free;
+}
+
+SlotInfo Machine::slotInfo() const {
+    Guard g(*this);
+    return SlotInfo { _slot.owner, _slot.label, _slot.done, _startupPending };
+}
+
+uint32_t Machine::beginStartupLines() {
+    Guard g(*this);
+    _startupPending = false;  // K5: a flag left from before this reset is stale
+    if (_rebootPending) {
+        return 0;  // F4: the restart runs them
+    }
+    if (_slot.owner == SlotOwner::Free) {
+        return installSlotLocked(SlotWho::of(SlotOwner::Startup), SlotLabel::Startup);
+    }
+    _startupPending = true;
+    return 0;
+}
+
+void Machine::discardStartupPending() {
+    Guard g(*this);
+    _startupPending = false;
+}
+
+bool Machine::slotDoneLocked() const {
+    if (_slot.owner != SlotOwner::Job) {
+        return _slot.done;
+    }
+    // The job's own record (by seq: a reset retires the admission's gen but keeps the record) is
+    // terminal or gone, its file is closed, no control effect is in flight and no launch of the
+    // job waits (ruling 13 clears it on every terminal path; this is the backstop).
+    const bool ownLive       = _hasLive && _live.seq == _slot.jobAdm.seq && !isTerminal(stateOf(_live));
+    const bool launchWaiting = _launch.phase != LaunchPhase::None && launchIsLocked(_slot.jobAdm);
+    return !ownLive && !_teardown && _effectGate == 0 && !launchWaiting;
+}
+
+SlotCandidate Machine::slotReleaseCandidate() const {
+    Guard         g(*this);
+    SlotCandidate c;
+    if (_slot.owner != SlotOwner::Free && slotDoneLocked()) {
+        c.id  = _slot.id;
+        c.arm = _slot.arm;
+    }
+    return c;
+}
+
+SlotRelease Machine::releaseSlotIfQuiet(const SlotQuiet& q, uint32_t& startupId) {
+    return releaseSlotCandidate(slotReleaseCandidate(), q, startupId);
+}
+
+void Machine::latchRebootPending() {
+    Guard g(*this);
+    _rebootPending = true;
+}
+
+bool Machine::rebootPending() const {
+    Guard g(*this);
+    return _rebootPending;
+}
+
+SlotRelease Machine::releaseSlotCandidate(const SlotCandidate& c, const SlotQuiet& q, uint32_t& startupId) {
+    startupId = 0;
+    Guard g(*this);
+    if (_slot.owner == SlotOwner::Free) {
+        return SlotRelease::NotHeld;
+    }
+    // F3: the slot must still be the candidate taken before the sample (same claim, not renewed
+    // since); a done set or a renewal after that is judged on the next pass's sample.
+    const bool same = c.id != 0 && _slot.id == c.id && _slot.arm == c.arm;
+    const bool done = same && slotDoneLocked();
+    // Spec 9.4: a mark still to be put back holds the slot until the loop took the rollback.
+    if (!(done && q.plannerEmpty && q.eventsEmpty && slotStateQuiet(q.state)) || rollbackPendingLocked(c)) {
+        return SlotRelease::Held;
+    }
+    if (_slot.owner == SlotOwner::Job) {
+        clearLaunchLocked();  // spec 2.7: the launch state is cleared at release
+    }
+    _slot = Slot {};
+    if (_startupPending) {
+        _startupPending = false;
+        if (q.state == ::State::Idle && !_rebootPending) {
+            startupId = installSlotLocked(SlotWho::of(SlotOwner::Startup), SlotLabel::Startup);
+            return SlotRelease::FreedForStartup;
+        }
+    }
+    return SlotRelease::Freed;
+}
 
 }  // namespace JobRec

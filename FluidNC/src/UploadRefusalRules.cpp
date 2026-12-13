@@ -15,20 +15,20 @@ bool configDumpAllowed(bool toFile, State s) {
     return !toFile || idleOrAlarm(s);
 }
 
-bool backgroundWriteAllowed(State s, bool jobNonTerminal) {
-    return idleOrAlarm(s) && !jobNonTerminal;
+bool backgroundWriteAllowed(State s) {
+    return idleOrAlarm(s);
 }
 
-bool pairingWriteAllowed(State s, bool jobNonTerminal, bool plannerEmpty) {
-    return backgroundWriteAllowed(s, jobNonTerminal) && plannerEmpty;
+bool pairingWriteAllowed(State s, bool plannerEmpty) {
+    return backgroundWriteAllowed(s) && plannerEmpty;
 }
 
-bool uploadAllowed(State s, bool jobNonTerminal) {
-    return backgroundWriteAllowed(s, jobNonTerminal);
+bool uploadAllowed(State s) {
+    return backgroundWriteAllowed(s);
 }
 
-UploadStep uploadStep(State s, bool jobNonTerminal) {
-    return uploadAllowed(s, jobNonTerminal) ? UploadStep::Run : UploadStep::Refuse;
+UploadStep uploadStep(State s) {
+    return uploadAllowed(s) ? UploadStep::Run : UploadStep::Refuse;
 }
 
 bool dropConnectionOnUploadFailure(bool refusedBusy) {

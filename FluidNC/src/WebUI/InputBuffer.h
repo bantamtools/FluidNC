@@ -17,6 +17,8 @@ namespace WebUI {
 
         operator bool() const;
 
+        bool isMacroInput() const override { return true; }  // macros push their lines here
+
         ~InputBuffer();
     };
 

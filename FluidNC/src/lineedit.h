@@ -30,6 +30,7 @@ private:
 
     bool editing      = false;
     bool needs_reecho = false;
+    bool overflow     = false;  // addchar dropped a byte since the last restart()
 
     char* thisaddr;
     char* startaddr;
@@ -94,6 +95,10 @@ public:
 
     // empty() returns true when no characters have been accumulated into
     // the current line buffer.  Used by Channel subclasses that delegate
-    // line accumulation to Lineedit to answer Channel::lineEmpty().
+    // line accumulation to Lineedit.
     bool empty() const { return endaddr == startaddr; }
+
+    // overflowed() is true once addchar has had to drop a byte since the
+    // last restart().  Read it before finish(), which restarts the editor.
+    bool overflowed() const { return overflow; }
 };

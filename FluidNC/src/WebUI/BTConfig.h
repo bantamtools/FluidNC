@@ -53,7 +53,12 @@ namespace WebUI {
 
         bool realtimeOkay(char c) override;
         bool lineComplete(char* line, char c) override;
-        bool lineEmpty() const override { return _lineedit == nullptr || _lineedit->empty(); }
+        void discardPartialLine() override {
+            Channel::discardPartialLine();
+            if (_lineedit) {
+                _lineedit->reset();
+            }
+        }
 
         Channel* pollLine(char* line) override;
     };

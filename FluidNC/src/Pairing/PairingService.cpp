@@ -319,16 +319,16 @@ Service::Auth Service::authenticate(const std::string&                          
     return Auth::Ok;
 }
 
-Tx Service::add(Record r) {
-    const Tx t = transact([&r](PairStore& s) { return toTx(s.add(std::move(r))); });
+Tx Service::add(Record r, const JobRec::SlotClaim& c) {
+    const Tx t = transact([&r](PairStore& s) { return toTx(s.add(std::move(r))); }, FlowHooks(), c);
     PairCrypto::secureZero(r.key.data(), r.key.size());
     return t;
 }
 
-Tx Service::addFromFlow(Record&& r, const std::function<Tx(FlowBook&)>& precommit, const std::function<void(FlowBook&, Tx)>& settle) {
+Tx Service::addFromFlow(Record&& r, const std::function<Tx(FlowBook&)>& precommit, const std::function<void(FlowBook&, Tx)>& settle, const JobRec::SlotClaim& c) {
     // The mutate moves from the caller's `r`, which the caller wipes; the
     // copy inside PairStore::add wipes itself.
-    return transact([&r](PairStore& s) { return toTx(s.add(std::move(r))); }, FlowHooks { &precommit, &settle, false });
+    return transact([&r](PairStore& s) { return toTx(s.add(std::move(r))); }, FlowHooks { &precommit, &settle, false }, c);
 }
 
 FlowLocks<std::mutex> Service::flowLocks() {
@@ -398,39 +398,40 @@ bool Service::deviceShared(const PairCrypto::Key32& clientPub, PairCrypto::Key32
     return true;
 }
 
-Tx Service::forget(const std::string& clientId) {
-    return transact([&clientId](PairStore& s) { return s.forget(clientId) ? Tx::Ok : Tx::NotFound; });
+Tx Service::forget(const std::string& clientId, const JobRec::SlotClaim& c) {
+    return transact([&clientId](PairStore& s) { return s.forget(clientId) ? Tx::Ok : Tx::NotFound; }, FlowHooks(), c);
 }
 
 // Forget all and Allow open clear the flow book when they commit (ruling 11).
-Tx Service::forgetAll() {
+Tx Service::forgetAll(const JobRec::SlotClaim& c) {
     return transact(
         [](PairStore& s) {
             s.forgetAll();
             return Tx::Ok;
         },
-        FlowHooks { nullptr, nullptr, true });
+        FlowHooks { nullptr, nullptr, true },
+        c);
 }
 
-Tx Service::allowOpen() {
+Tx Service::allowOpen(const JobRec::SlotClaim& c) {
     return transact(
         [](PairStore& s) {
             s.allowOpen();
             return Tx::Ok;
         },
-        FlowHooks { nullptr, nullptr, true });
+        FlowHooks { nullptr, nullptr, true },
+        c);
 }
 
 // The factory reset. Same shape as transact(): writer lock, write gate, then
 // persist before any RAM change, then commit under _state and fire listeners.
 // The new key is drawn and the new store built before the one flash write.
-Tx Service::resetForFactory(const JobRec::UploadReservation& reserved) {
+Tx Service::resetForFactory(const JobRec::SlotClaim& claim) {
     std::lock_guard<std::mutex> writer(_writer);
-    // The caller's upload reservation (GuardedTx.h step 2), taken before the
-    // idle check and held by the caller through the write and on to the
-    // restart: no job start or upload meanwhile. Not held: a job is live or
-    // an upload holds the card.
-    if (!reserved.held() || !writeAllowedNow()) {
+    // The caller's menu claim (GuardedTx.h step 2), taken before the idle
+    // check and held by the caller through the write and on to the restart:
+    // no job start or upload meanwhile. Not held: something else owns the slot.
+    if (!claim.held() || !writeAllowedNow()) {
         log_info("Pairing: factory reset refused while the machine is busy");
         return Tx::Refused;
     }
@@ -535,10 +536,10 @@ void Service::onAuthChange(std::function<void()> fn) {
 // Owner decision 2026-11-30: refuse unless idle (UploadRefusalRules::
 // pairingWriteAllowed). Plain reads, best effort: motion that starts during or
 // after the check is not interlocked (PROTOCOL.md 11.1). The transactions also
-// hold the upload reservation (GuardedTx.h step 2); $Pair/Invite uses this
-// check alone.
+// check the caller's slot claim (GuardedTx.h step 2).
 bool Service::writeAllowedNow() const {
-    return UploadRefusalRules::pairingWriteAllowed(sys.state, JobRec::instance().hasNonTerminal(), plan_get_current_block() == nullptr);
+    // The job half of the rule is the slot claim the callers hold.
+    return UploadRefusalRules::pairingWriteAllowed(sys.state, plan_get_current_block() == nullptr);
 }
 
 // The NVS-backed body of runGuardedTx (GuardedTx.h holds the order, the
@@ -546,6 +547,7 @@ bool Service::writeAllowedNow() const {
 struct Service::TxBody {
     Service&                             svc;
     const std::function<Tx(PairStore&)>& mutate;
+    const JobRec::SlotClaim&             claim;  // the caller's, held for the whole transaction
     PairStore                            snapshot, next;
     std::vector<std::string>             removed;
     std::vector<std::function<void()>>   listeners;
@@ -560,9 +562,9 @@ struct Service::TxBody {
         mbedtls_platform_zeroize(devPriv.data(), devPriv.size());
     }
     // Under _writer (GuardedTx.h step 2).
-    JobRec::UploadReservation reserve() { return JobRec::UploadReservation(JobRec::instance()); }
-    bool                      writeAllowed() { return svc.writeAllowedNow(); }
-    void                      noteRefused() { log_info("Pairing: change refused while the machine is busy"); }
+    ClaimView reserve() { return ClaimView { claim }; }
+    bool      writeAllowed() { return svc.writeAllowedNow(); }
+    void      noteRefused() { log_info("Pairing: change refused while the machine is busy"); }
     // Under _writer and _state. The listener list is copied here, before the
     // write, so nothing from the write to the settle allocates.
     void prepare() {
@@ -626,9 +628,9 @@ struct Service::TxBody {
     Tx committedTx() const noexcept { return partlySaved ? Tx::StorageError : Tx::Ok; }
 };
 
-Tx Service::transact(const std::function<Tx(PairStore&)>& mutate, const FlowHooks& hooks) {
+Tx Service::transact(const std::function<Tx(PairStore&)>& mutate, const FlowHooks& hooks, const JobRec::SlotClaim& c) {
     FlowLocks<std::mutex> L = flowLocks();
-    TxBody                body { *this, mutate };
+    TxBody                body { *this, mutate, c };
     return runGuardedTx(L, body, hooks);
 }
 

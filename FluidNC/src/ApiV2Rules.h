@@ -174,10 +174,10 @@ struct StartSnapshot {                        // everything decideStart reads, t
     bool         detect_blind;                // MediaGen::blind()
     bool         cache_hit;                   // row 3: UploadCache::lookup(path, size, sha256, media_gen)
     bool         cache_unused;                // row 3 (D12): that entry has backed no admitted start; read only when cache_hit
-    bool         cache_fresh;                 // row 3 (D12 addendum): that entry was inserted at an admission count
+    bool         cache_fresh;                 // row 3 (D12 addendum): that entry was stamped with a newest seq
                                               // >= JobRec forgottenThrough(); read only when cache_hit and saturated
     bool         file_size_matches;           // row 3: stat("/sd/"+path) size == cached size
-    bool         non_terminal_exists;         // busy: hasNonTerminal (any origin)
+    bool         slot_busy;         // busy: the slot is held, or a live job record exists (any origin)
     MachineState machine;                     // busy, unlock, alarm, other
     bool         last_is_api_cancel_with_unlock_alarm;  // unlockEligible(most recent record)
 };
@@ -195,8 +195,8 @@ struct StartDecision {
 };
 // Spec 4.3. After the api_disabled and bad-request gates, in this order:
 //   row 1  ring record: same sha -> Replay, else 409 id_conflict;
-//   row 2  seen-ID set: SameDigest -> 409 history_unavailable, OtherDigest ->
-//          409 id_conflict (also inside a blind period);
+//   row 2  seen-ID set: SameDigest -> 409 history_unavailable, OtherDigest or
+//          OtherOrigin (a USB job's ID) -> 409 id_conflict (also inside a blind period);
 //   row 4  ids_saturated, unless an exact, unused cache entry, uploaded
 //          after every forgotten ID was admitted, outside a blind period
 //          proves the start new (Amendment D12 and its upload-age addendum)
@@ -224,10 +224,62 @@ bool startProofBlind(bool blind_before, uint32_t gen_at_lookup, bool blind_after
 enum class LookupAction : int8_t { Found, HistoryUnavailable, UnknownJob };
 LookupAction decideJobLookup(bool found, JobRec::Seen seen, bool ids_saturated);
 
+// GET /api/v2/job?token=X (spec 5.1). The `detail` strings, verbatim.
+inline constexpr char kDetailTokenAndId[]   = "give token or client_job_id, not both";
+inline constexpr char kDetailNotAToken[]    = "token is not a job token";
+inline constexpr char kDetailEarlierBoot[]  = "token is from an earlier power-on";
+inline constexpr char kDetailUnknownToken[] = "unknown token";
+// Today's default text for history_unavailable, shared (WebUI detailFor returns it too).
+inline constexpr char kDetailHistoryUnavailable[] = "job history unavailable";
+
+// The client_job_id branch's malformed detail (400), verbatim.
+inline constexpr char kDetailNotAUuid[] = "client_job_id is not a UUID";
+// The client_job_id branch's unknown id (404), verbatim.
+inline constexpr char kDetailUnknownClientJobId[] = "unknown client_job_id";
+
+// Row 1 and the branch choice, from how many URL query arguments carry each
+// name: both -> Both (400, kDetailTokenAndId); token only -> ByToken, or
+// TokenRepeated (400, kDetailNotAToken) when it occurs more than once;
+// client_job_id only -> ById, or IdRepeated (400, kDetailNotAUuid) when it
+// occurs more than once; neither -> Current (the no-argument read). Row 1
+// applies whatever the two values or counts are. A repeated name is never
+// answered from its first value.
+enum class JobQuery : int8_t { Both, TokenRepeated, IdRepeated, ByToken, ById, Current };
+JobQuery decideJobQuery(int tokenCount, int idCount);
+
+struct TokenLookup {
+    Code        code;    // Ok (found), BadRequest, UnknownJob or HistoryUnavailable
+    const char* detail;  // one of the constants above; nullptr for Ok only
+};
+// Rows 2-6. parsed false -> {BadRequest, kDetailNotAToken}; OtherBoot ->
+// {UnknownJob, kDetailEarlierBoot}; NotIssued -> {UnknownJob,
+// kDetailUnknownToken}; Found -> {Ok, nullptr}; Evicted ->
+// {HistoryUnavailable, kDetailHistoryUnavailable}.
+TokenLookup decideTokenLookup(bool parsed, JobRec::SeqFind f);
+// A query argument as the WebServer hands it over: true when `s` is non-null
+// and its C string is all `len` bytes. urlDecode can put a NUL in the String
+// (%00), and the bytes before it must not pass as the whole value: an
+// argument that is not whole is malformed (400 with its branch's detail).
+bool wholeQueryArg(const char* s, size_t len);
+// wholeQueryArg(token, len), then parseToken, then m.findBySeq (only when
+// both pass), then decideTokenLookup. `len` is the argument's length (the
+// String's length() over HTTP). `out` is written only on Ok. No Record
+// local: the caller supplies `out` (the HTTP scratch s.a).
+TokenLookup lookupJobByToken(const JobRec::Machine& m, const char* token, size_t len, JobRec::Record& out);
+
 // Unlock rule input (ledger M50): `r` is the most recent record
-// (JobRec::current when nothing is live) and is `cancelled` with cancel_origin
-// api and error.alarm AbortCycle (3) or HomingFailReset (6).
+// (JobRec::current when nothing is live), an API job's (origin api), and is
+// `cancelled` with cancel_origin api and error.alarm AbortCycle (3) or
+// HomingFailReset (6). A legacy or menu job cancelled over the API does not
+// qualify: the Alarm it leaves is not cleared by the next API start.
 bool unlockEligible(const JobRec::Record& r);
+// The start's read of the most recent record (JobRec::current into `out`, the HTTP scratch) and
+// the unlock rule's input: unlockEligible(out), and the unlock still armed, read in the same
+// critical section. An API cancel arms it; an alarm raised later with nothing live and no
+// control in flight (a jog into a limit, a failed bare $H, a Ctrl-X during a jog) and any new
+// admission clear it, so an old cancel never authorises clearing an alarm nobody acknowledged.
+// Returns whether a record exists.
+bool snapshotStartRecord(const JobRec::Machine& m, JobRec::Record& out, bool& unlock_eligible);
 
 // ---------------------------------------------------------------- upload (4.8.2)
 
@@ -256,17 +308,18 @@ public:
     explicit constexpr UploadCache(const Lock* lock, void (*invalidated)() = nullptr) : _lock(lock), _invalidated(invalidated) {}
     // Replaces an entry for the same file, else evicts the oldest. `epoch` is
     // the media generation the upload was verified under (MediaGen, spec 6.2).
-    // `admissions_at_insert` is JobRec apiAdmissions() as the upload path read
-    // it (D12 addendum: upload age); 0 is the oldest possible, so an entry
-    // inserted without it never proves a start once the set is saturated.
-    void insert(const char* path, uint32_t size, const uint8_t sha[32], uint32_t epoch, uint32_t admissions_at_insert = 0);
+    // `newest_seq_at_insert` is JobRec newestSeq() as the upload path read it
+    // (D12 addendum: upload age, in seq units, PR 7 ruling 9); 0 is the oldest
+    // possible, so an entry inserted without it never proves a start once the
+    // set is saturated.
+    void insert(const char* path, uint32_t size, const uint8_t sha[32], uint32_t epoch, uint32_t newest_seq_at_insert = 0);
     // true iff an entry matches path (exactly), size, sha and epoch (exactly:
     // an entry from another mount, a swapped card, is never found); *cached_size
     // is the entry's size, for the adapter's stat comparison; *used_out is its
-    // `used` flag (Amendment D12); *admissions_out its admissions_at_insert.
+    // `used` flag (Amendment D12); *newest_seq_out its newest_seq_at_insert.
     // No side effect.
     bool lookup(const char* path, uint32_t size, const uint8_t sha[32], uint32_t epoch, uint32_t* cached_size = nullptr,
-                bool* used_out = nullptr, uint32_t* admissions_out = nullptr) const;
+                bool* used_out = nullptr, uint32_t* newest_seq_out = nullptr) const;
     // Amendment D12, the single-use proof: test-and-set of the exact match's
     // `used` flag. true only if an exact, unused entry was found and is now
     // marked used. unclaim clears the flag on the exact match if it is still
@@ -294,7 +347,7 @@ private:
         uint32_t epoch;
         uint32_t seq;   // insertion order; 0 == empty
         bool     used;  // Amendment D12: a start backed by this entry was admitted; false on insert
-        uint32_t admissions_at_insert;  // D12 addendum: JobRec apiAdmissions() when the upload was inserted
+        uint32_t newest_seq_at_insert;  // D12 addendum: JobRec newestSeq() when the upload was inserted
     };
     // The index of the entry lookup, claim and unclaim match exactly, or -1. The caller holds the guard.
     int exact(const char* path, uint32_t size, const uint8_t sha[32], uint32_t epoch) const;
@@ -329,8 +382,8 @@ StartClaim claimStartProof(UploadCache& c, const StartBody& b, uint32_t media_ge
 // The cache proof of a start snapshot (spec 4.3 rows 3-4, 6.2, Amendment D12),
 // the one place handleJobs and the tests build it: reads `blind` before the
 // lookup, looks `b` up exactly under `media_gen` (cache_hit, cache_unused =
-// the entry's flag is clear, cache_fresh = the entry was inserted at an
-// admission count >= `forgotten_through`, JobRec forgottenThrough() as the
+// the entry's flag is clear, cache_fresh = the entry was stamped with a
+// newest seq >= `forgotten_through`, JobRec forgottenThrough() as the
 // handler read it before the lookup), stats the card for the cached size
 // (file_size_matches), then re-reads `blind` and `media_gen` after the lookup
 // and the stat (detect_blind = startProofBlind), so a blind period or card
@@ -375,9 +428,11 @@ private:
     bool             _armed = false;
 };
 
-// apiAccept for a start holding `g`: Accepted disarms it (the flag stays set,
-// whatever execute then does); any refusal releases it at once.
-JobRec::AcceptResult apiAcceptClaimed(StartClaimGuard& g, JobRec::Machine& m, const JobRec::ApiStart& start, bool machine_idle,
+// apiAccept for a start holding the slot claim `slot` (spec 2.7) and `g`: Accepted disarms `g`
+// (the flag stays set, whatever execute then does) and converts `slot` to the job; any refusal
+// releases `g` at once.
+JobRec::AcceptResult apiAcceptClaimed(const JobRec::SlotClaim& slot, StartClaimGuard& g, JobRec::Machine& m,
+                                      const JobRec::ApiStart& start, const JobRec::LaunchSpec& launch, bool machine_idle,
                                       JobRec::Admission& out, JobRec::Record* snapshot = nullptr);
 
 // The query of POST /api/v2/files, validated (4.8.2; sha256 mandatory, M6).
@@ -393,7 +448,7 @@ struct UploadSnapshot {
     bool         headers_ok;  // mutationHeadersOk(Route::Files, ...)
     bool         query_ok;    // uploadQueryValid
     MachineState machine;
-    bool         non_terminal_exists;
+    bool         slot_busy;
     uint64_t     sd_free_bytes;
     uint32_t     size;
     uint32_t     heap_free;     // $Heap "free" at START (UploadMemoryRules)
@@ -443,14 +498,15 @@ struct ControlSnapshot {
     bool   api_enabled;
     bool   headers_ok;
     bool   body_ok;
-    bool   token_found;         // JobRec::findByToken
+    bool   token_found;         // token_find == JobRec::SeqFind::Found
     bool   token_is_live;       // the token names the live non-terminal record
     bool   token_terminal;      // the token's record is terminal
-    bool   live_exists;         // a non-terminal record exists
-    bool   live_is_api;         // its origin is api
+    bool   live_exists;         // a non-terminal record exists, of any origin (spec 3.1)
     int8_t live_state;          // its JobRec::State
     bool   live_api_resumable;  // its api_resumable
-    bool   token_maybe_evicted;    // ids_saturated || ringEvicted: an unknown token may belong to an evicted record
+    JobRec::SeqFind token_find;  // snapshotControl: findBySeq's answer for the token (NotIssued when the
+                                 // token is null). decideControl reads it only when !token_found:
+                                 // Evicted -> 409 history_unavailable, anything else -> 404 unknown_job.
 };
 // Fills the token_* and live_* members from the lookups the adapter made.
 // `live` is only read when live_exists.
@@ -458,10 +514,13 @@ void fillControlSnapshot(ControlSnapshot& s, bool token_found, const JobRec::Rec
                          const JobRec::Record& live);
 
 // The one snapshot both halves of a control decide on (request time in the
-// adapter, dequeue time in runQueuedControl), so they cannot drift: looks up
-// `token` (null or unknown -> not found) into `token_rec`, the live
-// non-terminal record into `live`, and fills every token_*, live_* and
-// token_maybe_evicted member. The gate members (api_enabled, headers_ok,
+// adapter, dequeue time in runQueuedControl), so they cannot drift: parses
+// `token` with parseToken and reads it with JobRec::Machine::findBySeq into
+// `token_rec` (the sequence rule, spec 3.2; a null token is NotIssued), the
+// live non-terminal record into `live`, and fills every token_* and live_*
+// member. The two reads are two critical sections: when the second finds the
+// token's own record (the same seq), it replaces the first, so a job that ended
+// between them is decided as ended. The gate members (api_enabled, headers_ok,
 // body_ok) are the caller's.
 void snapshotControl(const JobRec::Machine& m, const char* token, ControlSnapshot& s, JobRec::Record& token_rec,
                      JobRec::Record& live);
@@ -480,8 +539,9 @@ struct ControlDecision {
     int           http;  // status for every action
     JobRef        job;   // body `job` member
 };
-// An unknown token is 409 history_unavailable when token_maybe_evicted, else
-// 404 unknown_job (spec 4.4). Every other branch is unchanged.
+// An unknown token follows the sequence rule (spec 3.2), as the token read
+// does: token_find Evicted is 409 history_unavailable; OtherBoot and NotIssued
+// are 404 unknown_job. Every other branch is unchanged.
 ControlDecision decideControl(Control c, const ControlSnapshot& s);
 
 // Dequeue-time revalidation (spec 5.3). Runs on the protocol task when an
@@ -534,7 +594,8 @@ void           applyQueuedDecision(JobRec::Machine& m, QueuedDecision& d);
 // needs (FeedHold: Running; Reset: Cancelling, or Cancelled for a job whose file had already
 // closed (C1); ClearPendingRun: the cancelled record itself),
 // else None (the job ended meanwhile, or a reset cleared the gate). CycleStart has no gate (see
-// runQueuedControl) and is returned as it is.
+// runQueuedControl); it is CycleStart only while JobRec::Machine::confirmResume holds (the token's
+// record is still Paused and api_resumable, and no operator hold is latched), else None.
 ControlEffect confirmQueuedEffect(const JobRec::Machine& m, const QueuedControl& q);
 
 // The protocol task's whole handling of a dequeued control (spec 5.3, second review B2):
@@ -639,16 +700,32 @@ struct Out {
     bool   overflow;
 };
 
+constexpr size_t kReplyCap = 1024;  // spec 4.8: no reply exceeds 1 KB (HTTP and $Job/Status)
+constexpr size_t kInfoCap  = 1280;  // GET /api/v2/info and $Api/Info (ruling 4); job replies keep kReplyCap
+
+// info.features (spec 8), in its order. Strings are only ever added.
+inline constexpr const char* kFeatures[] = { "operation_slot",  "control_any_origin", "usb_jobs",
+                                             "job_token_lookup", "run_checks_file",   "usb_info",
+                                             "skip_mark",        "mark_after_motion", "line_integrity" };
+constexpr size_t             kFeatureCount = sizeof(kFeatures) / sizeof(kFeatures[0]);
+
 // d2's comment vocabulary version (semver), reported as info.dialect.comments
 // (Q-OUT10). Must equal "comment_vocab" in the vendored
 // tests/generated/comment-vocabulary.json (test dialectMatchesVendoredVocab).
 extern const char* const kCommentVocabVersion;
 constexpr int            kMaxPathInfo  = 68;   // limits.max_path: "/sd/" + 64 (spec 4.8)
 constexpr size_t         kMaxDetail    = 128;  // error body `detail`, cut at a UTF-8 boundary
-constexpr size_t         kMaxInfoField = 64;   // each info string, cut at a UTF-8 boundary
+constexpr size_t         kMaxInfoField = 64;   // each info string, cut at a UTF-8 boundary, so info fits kInfoCap
+
+// A config string's copy for info (fix wave C3), taken under the config string lock: at most
+// kMaxInfoField + 1 bytes and a NUL. The extra byte is the one encodeInfo's UTF-8 cut reads, so the
+// copy encodes exactly as the live string would. A null src copies as "".
+constexpr size_t kInfoFieldCopy = kMaxInfoField + 2;
+void             copyInfoField(char (&dst)[kInfoFieldCopy], const char* src, size_t len);
 
 // A job record (4.8.4 `job` object), or `null` when r == nullptr.
-//   client_job_id: null unless origin api and non-empty; sha256: null unless has_sha256.
+//   client_job_id: null unless non-empty (any origin; only API and USB records have one, PR 7
+//     ruling 11); sha256: null unless has_sha256.
 //   ended_ms: null when 0. outcome: the terminal state name, else null (plan decision 11).
 //   error: null unless error_code, alarm or fw_error is set (plan decision 12);
 //     code/bt_code from the job error.code (ledger 1.3), a line error (no code,
@@ -688,6 +765,20 @@ constexpr int32_t kNoFwError = INT32_MIN;
 void encodeError(Out& o, Code c, Route route, int32_t fw_error_or_min, const char* detail, const JobRec::Record* job,
                  bool include_job, const char* machine_state, const History* h);
 
+// GET /api/v2/job's reply body for query `q` into `o` (spec 4.2: $Job/Status sends these bytes, PR 7
+// ruling 16); returns the HTTP status. Both, TokenRepeated, IdRepeated: 400 with their details.
+// ByToken: lookupJobByToken(m, arg, len, a). ById: wholeQueryArg and parseUuid, else 400
+// kDetailNotAUuid; then the lowercase canonical id, m.lookupClientJobId(id, a) (the record into
+// `a`, the seen-ID entry and the saturation, in one section), and decideJobLookup (404 kDetailUnknownClientJobId; 409 kDetailHistoryUnavailable).
+// Current: current(b). A record reply is encodeEnvelope(o, rec, machine_state, &h); an error is
+// encodeError(o, code, Route::Job, kNoFwError, detail, nullptr, false, nullptr, &h). `len` is the
+// argument's length as delivered (the String's over HTTP, the line's over USB), never recomputed.
+// Ruling 17: when the body overflows `o`, `o` is rewritten as the 500 "reply too large" body
+// (WebUI sendOut's) and 500 is returned, so HTTP and USB agree even then. No Record local: the
+// caller supplies `a` and `b` (the HTTP request scratch, or UsbJobs' statics).
+int encodeJobRead(Out& o, const JobRec::Machine& m, JobQuery q, const char* arg, size_t len, const char* machine_state, const History& h,
+                  JobRec::Record& a, JobRec::Record& b);
+
 // GET /api/v2/info (4.8.1). A null string encodes as "" except model
 // ("unknown"), cfg_sha256 (null) and comments_vocab (kCommentVocabVersion).
 struct InfoFields {
@@ -715,8 +806,18 @@ struct InfoFields {
     // and the machine can show a code (an OLED), which adds "code" to pair_flows.
     bool        pair_open = false;
     bool        code_flow = false;
+    // $Api/Info (spec 7.2): kid is f.kid in both modes, and verbose_errors follows api_enabled.
+    // False (the network forms): kid is null in open mode, and there is no verbose_errors member.
+    bool show_identity  = false;
+    int  verbose_errors = 0;  // config->_verboseErrors; written only with show_identity
+    // Ruling 7: false writes "sd_free_bytes":null. Only $Api/Info sets it false.
+    bool sd_free_known = true;
 };
-// The history member, when present, is the last member of the object.
+// features lists kFeatures in order (the minimal form, HttpRules::minimalInfoJson, has none). With
+// show_identity (the $Api/Info form) kid is f.kid in both modes and "verbose_errors":0|1 follows
+// api_enabled; the mode fields are the network form's for f.enforcing. The history member, when
+// present, is the last member of the object. Every form fits kInfoCap - 1 bytes with the widest
+// strings and history (pinned by infoBudgetsForJsonEscaping); write it into an Out of kInfoCap.
 void encodeInfo(Out& o, const InfoFields& f);
 
 // mDNS TXT (PROTOCOL 11.12): whether the wifi task writes the pairing keys

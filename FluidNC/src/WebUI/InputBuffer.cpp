@@ -7,7 +7,9 @@
 namespace WebUI {
     InputBuffer inputBuffer;
 
-    InputBuffer::InputBuffer() : Channel("macros") {}
+    InputBuffer::InputBuffer() : Channel("macros") {
+        _queueFromOutside = true;
+    }
 
     InputBuffer::operator bool() const { return true; }
 

@@ -14,15 +14,14 @@
 //
 // runGuardedTx is the one body behind transact() and addFromFlow():
 //   1. take _writer (held to the end);
-//   2. take the upload reservation (body.reserve(): JobRec::UploadReservation
-//      on the device), then the idle check; when either refuses,
-//      body.noteRefused(), settle(Refused) and return. The reservation is
-//      atomic with job admission and is refused while a job is live or
-//      tearing down or an upload holds it; while it is held, job starts and
-//      uploads are refused. It is held through the stage and the commit
-//      (released after step 6, and by its destructor on every other exit).
-//      The idle check runs BEFORE the precommit, so a refused add never
-//      reserves anything in the flow book;
+//   2. check the caller's slot claim (body.reserve(): a ClaimView of the
+//      JobRec::SlotClaim the caller passed in, which it took at dispatch, at
+//      the HTTP route's entry or from the menu), then the idle check; when
+//      either refuses, body.noteRefused(), settle(Refused) and return. The
+//      transaction never takes, converts or releases the claim: the caller
+//      holds it through the stage and the commit, and ends it. The idle
+//      check runs BEFORE the precommit, so a refused add never reserves
+//      anything in the flow book;
 //   3. the precommit under _flows; a non-Ok result is settled and returned
 //      with nothing written;
 //   4. body.prepare() under _state: copy the store and everything the
@@ -47,6 +46,7 @@
 // still under _writer and _flows, and the exception then propagates.
 #include "FlowBook.h"
 #include "PairStore.h"
+#include "../JobRecord.h"
 
 #include <atomic>
 #include <cstdint>
@@ -195,8 +195,17 @@ bool commitAndSettle(FlowLocks<Mutex>& L, Body& body, SettleOnce<Mutex>& pending
 
 }  // namespace detail
 
+// The view of the caller's claim a transaction body hands back from
+// reserve(): held() asks the slot, release() does nothing (the caller owns
+// the claim and ends it).
+struct ClaimView {
+    const JobRec::SlotClaim& c;
+    bool                     held() const { return c.held(); }
+    void                     release() {}
+};
+
 // Body (duck-typed):
-//   R    reserve();                // under _writer: an RAII reservation with held() and release()
+//   R    reserve();                // under _writer: a view of the caller's claim with held() and release()
 //   bool writeAllowed();           // under _writer and the reservation
 //   void noteRefused();            // under _writer: the reservation or the idle check refused
 //   void prepare();                // under _writer and _state
@@ -239,7 +248,7 @@ Tx runGuardedTx(FlowLocks<Mutex>& L, Body& body, const FlowHooks& hooks) {
     }
     Tx         result = Tx::Ok;
     const bool moved  = detail::commitAndSettle(L, body, pending, result);
-    reserved.release();  // written and committed
+    reserved.release();  // written and committed (a no-op for a ClaimView)
     if (hooks.clearOnOk) {
         clearBookUnderWriter(L);  // RAM changed, whatever `result` reports
     }

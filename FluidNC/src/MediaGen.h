@@ -6,8 +6,11 @@
 // every card-detect edge delivered, and on entry to and exit from every polling
 // blind period. A cache entry carries the generation it was verified under and
 // never matches after a bump. A blind period is a stretch in which the polling
-// task may not see a card-detect edge (a menu scan, XModem's paused polling);
-// while one is open (blind()), cache proof is neither published nor used.
+// task may not see a card-detect edge: a menu scan (sd_populate_files_menu, run
+// on every card-detect edge, after an RSS download and on a rename fallback) and
+// XModem's paused polling. While one is open (blind()), cache proof is neither
+// published nor used, and an SD start refuses busy; a scan between a start's
+// install and its open ends the job open_failed.
 // Pure C++, atomics only; any task may call.
 #pragma once
 
@@ -25,9 +28,10 @@ namespace MediaGen {
     void     resetForTest();                             // counter 1, blind 0
 
     // A blind period whose end belongs to the polling task (Task 22 fix round 1,
-    // PR3 review fix 2). Every blind period is one of these: XModem's paused
-    // polling and every menu scan. The edge a blind period may have missed must
-    // be processed by the poller, the only task that handles card-detect edges,
+    // PR3 review fix 2). Every blind period is one of these: every menu scan
+    // (esp32/sdmmc.cpp, esp32/sdspi.cpp) and XModem's paused polling
+    // (ProcessSettings.cpp). The edge a blind period may have missed must be
+    // processed by the poller, the only task that handles card-detect edges,
     // before the period ends (spec 6.2), so no blind period ends on the task
     // that opened it. The constructor enters the period; handOff() (or, on any
     // other way out, a throw included, the destructor) arms one pending exit,
@@ -67,6 +71,23 @@ namespace MediaGen {
         poll();
         while (n-- > 0) {
             blindExit();
+        }
+        return true;
+    }
+
+    // Ruling 4: a press that chooses a file on the card (Run Next's short press and hold-skip)
+    // first waits for a blind period whose end the poller has not yet consumed (a scan after an
+    // RSS download, a rename or a card edge). True as soon as !blind(). Otherwise calls sleep()
+    // and checks again, at most `tries` times; false when detection is still blind after the last
+    // sleep. Host-tested with a fake sleep.
+    template <class Sleep>
+    bool waitUntilSighted(Sleep&& sleep, uint32_t tries) {
+        while (blind()) {
+            if (tries == 0) {
+                return false;
+            }
+            --tries;
+            sleep();
         }
         return true;
     }

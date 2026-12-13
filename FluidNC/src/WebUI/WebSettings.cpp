@@ -30,17 +30,16 @@
 
 #include "Commands.h"  // COMMANDS::restart_MCU();
 #include "WifiConfig.h"
-#include "../Protocol.h"  //  protocol_set_pending_file
-#include "../JobRecord.h"  // d3 J1/J4 hooks
-#include "../PendingFileRun.h"  // clearIf: the launch guard's unwind (final review, I1)
-#include "../UploadRefusalRules.h"  // backgroundWriteAllowed
+#include "../Protocol.h"
+#include "../StartFw.h"  // StartFw::start: a legacy start's step 2 (spec 2.7)
+#include "../JobRecord.h"  // d3 J1
 #include "../System.h"            // sys
 
 #include "src/HashFS.h"
 #include "src/SHA256Hex.h"  // ESP222 SD/Checksum: streaming SHA-256 of an uploaded file
 
 #include <cstring>
-#include <new>  // std::bad_alloc: the pin path of a run (PR 4 gate, R5)
+#include <new>  // std::bad_alloc (PR 4 gate, R5)
 #include <filesystem>
 #include <sstream>
 #include <iomanip>
@@ -115,13 +114,16 @@ namespace WebUI {
     }
 }
 
-Error WebCommand::action(char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
+Error WebCommand::action(char* value, WebUI::AuthenticationLevel auth_level, Channel& out, const JobRec::SlotClaim& claim) {
     if (_cmdChecker && _cmdChecker()) {
         return Error::AnotherInterfaceBusy;
     }
     char empty = '\0';
     if (!value) {
         value = &empty;
+    }
+    if (_claimedAction) {
+        return _claimedAction(value, auth_level, out, claim);
     }
     return _action(value, auth_level, out);
 };
@@ -222,20 +224,15 @@ namespace WebUI {
         return Error::Ok;
     }
 
-    // A LocalFS (SoC flash) write must not run while a job runs. These
-    // commands also need Idle or Alarm (their WebCommand checker).
-    static bool localFsBusy(Channel& out) {
-        if (UploadRefusalRules::backgroundWriteAllowed(sys.state, JobRec::instance().hasNonTerminal())) {
-            return false;
-        }
-        log_to(out, "Busy: a job is running");
-        return true;
+    // The LocalFS writes' checker (true refuses with error 8, IdleError): today's Idle-or-Alarm
+    // check, and (F1) a refusal while a job owns the slot. A line read from a job's own file takes
+    // the job-file route with no claim of its own, so the slot alone does not keep these out of
+    // a job's Idle moments; $XR and $Pair/Invite refuse the same way.
+    static bool localFsWriteRefused() {
+        return notIdleOrAlarm() || JobRec::instance().slotInfo().owner == JobRec::SlotOwner::Job;
     }
 
     static Error formatLocalFS(char* parameter, AuthenticationLevel auth_level, Channel& out) {  // ESP710
-        if (localFsBusy(out)) {
-            return Error::AnotherInterfaceBusy;
-        }
         if (localfs_format(parameter)) {
             return Error::FsFailedFormat;
         }
@@ -338,7 +335,8 @@ namespace WebUI {
         return Error::Ok;
     }
 
-    static Error setWebSetting(char* parameter, AuthenticationLevel auth_level, Channel& out) {  // ESP401
+    // The nested setting runs under the [ESP401] line's own claim (spec 2.2).
+    static Error setWebSetting(char* parameter, AuthenticationLevel auth_level, Channel& out, const JobRec::SlotClaim& claim) {  // ESP401
         // The string is of the form "P=name T=type V=value
         // We do not need the "T=" (type) parameter because the
         // Setting objects know their own type.  We do not use
@@ -366,7 +364,7 @@ namespace WebUI {
         }
         char* sval = scan + strlen(" V=");
 
-        Error ret = do_command_or_setting(spos, sval, auth_level, out);
+        Error ret = do_command_or_setting(spos, sval, auth_level, out, SlotContext::under(claim));
         return ret;
     }
 
@@ -562,9 +560,9 @@ namespace WebUI {
         return Error::Ok;
     }
 
-    // The checks every file run makes before admission, and the  strip.
-    // Sets path_to_open (the stripped path, or `parameter`) on Error::Ok.
-    static Error prepareRun(const char* fs, char* parameter, Channel& out, std::string& stripped_storage, const char*& path_to_open) {
+    // The checks every file run makes before its claim's step 2 (spec 2.7): the state, then a
+    // name. The strip  and the file check are StartPrep's (StartFw::start).
+    static Error prepareRun(char* parameter, Channel& out) {
         if (sys.state == State::Alarm || sys.state == State::ConfigAlarm) {
             log_to(out, "Alarm");
             return Error::IdleError;
@@ -582,131 +580,55 @@ namespace WebUI {
             log_to(out, "Missing file name!");
             return Error::InvalidValue;
         }
-
-        // : strip completion prefix at action layer (SD only).
-        path_to_open = parameter;
-        if (strcmp(fs, "sd") == 0) {
-            path_to_open = CompletionMark::resolve_with_strip(
-                parameter, stripped_storage);
-            // nullptr means a required unmark-at-start failed on an existing
-            // file. Abort rather than plot under a ✓ name, which could leave a
-            // false completion mark after a crash.
-            if (path_to_open == nullptr) {
-                log_to(out, "Cannot prepare file to run");
-                return Error::FsFailedRenameFile;
-            }
-        }
         return Error::Ok;
     }
 
-    // execute(handle) for an admitted run (spec 5.1): home first if needed
-    // (SD only), else open now through JobLaunch::execute.
-    static Error runAdmitted(const char* fs, const char* path_to_open,
-                             AuthenticationLevel auth_level, Channel& out, const JobRec::Admission& a) {
-        // Auto-home before running if unhomed. Restricted to fs=="sd"
-        // because the deterministic post-homing open
-        // (protocol_run_pending_file_after_homing) hardcodes the SD
-        // filesystem when reopening the stashed path — a LocalFS path
-        // stashed via PendingFileRun would reopen against SD, finding the
-        // wrong file. LocalFS callers take the immediate-open path.
-        if (strcmp(fs, "sd") == 0 && protocol_home_before_run_if_needed(path_to_open, a)) {
-            return Error::Ok;
-        }
-
-        // Immediate-open path — homed, can't home, EggBot, or LocalFS.
-        Error openErr;
-        switch (protocol_execute_job_file(fs, path_to_open, auth_level, out, a, false, openErr)) {
-            case JobLaunch::Result::Opened:
-            case JobLaunch::Result::Stale:  // a reset or a newer admission retired it: report nothing
-                return Error::Ok;
-            case JobLaunch::Result::OpenFailed:  // d3 J4, made by execute
-                break;
-        }
-        if (openErr == Error::InvalidValue) {
-            log_to(out, "Missing file name!");
-        } else if (openErr == Error::FsFailedMount) {
-            log_to(out, "SD card not present or failed to mount");
-        }
-        return openErr;
-    }
-
-    // $SD/Run, [ESP220] and LocalFS [ESP700]: admit (Origin::Legacy), then execute.
-    Error runFile(const char* fs, char* parameter,
-                         AuthenticationLevel auth_level, Channel& out) {
-        std::string stripped_storage;
-        const char* path_to_open = nullptr;
-        Error       err          = prepareRun(fs, parameter, out, stripped_storage, path_to_open);
+    // $SD/Run, [ESP220] and LocalFS [ESP700]: step 2 (spec 2.7, F4) under the line's claim, then
+    // admit (Origin::Legacy) and reply. Step 2 runs in StartFw::start: for SD, under the media
+    // lock, the mount, the generation, the  strip and the stat; for LocalFS the stat. No card
+    // is error:60 ("SD card not present or failed to mount"), a missing file error:66, a refused
+    // strip error:70, each before any record or homing, with the removed mark put back. A Start
+    // line from a job's own file holds SlotClaim::none: Busy, nothing touched.
+    // The install re-reads the machine state at the admit call. A refusal (not Idle, a job
+    // admitted or active, an upload holding the card, spec 5.6, or what step 2 prepared changed
+    // since: a reset, the card, a blind period, a pending reboot) is Busy, and StartPrep puts the
+    // mark back. Spec 8.3: an SD file stays pinned until the open; a writer holding a
+    // reservation on it refuses the run as Busy.
+    // The protocol loop then homes first (an SD file on an unhomed machine) or opens the file on
+    // its next pass (step 4); a failed open there ends the record (open_failed) and is logged
+    // ("Cannot open SD file: <path> (<error>)").
+    Error runFile(const char* fs, char* parameter, AuthenticationLevel auth_level, Channel& out, const JobRec::SlotClaim& claim) {
+        Error err = prepareRun(parameter, out);
         if (err != Error::Ok) {
             return err;
         }
-        JobRec::Admission a;
-        // The machine state is read at the admit call. A refusal (not Idle, a
-        // job admitted or active, or an upload holding the card, spec 5.6) is
-        // the same Busy reply as above.
-        // Spec 8.3: the file stays pinned until execute opens it (an SD file only; LocalFS
-        // pins nothing). A writer holding a reservation on it refuses the run as Busy.
-        // The pin path is freed before the run (PR 4 gate, R5), and out of memory while
-        // building it refuses the run with the same Busy error, before any admission;
-        // the handler only sets a flag, and the refusal cannot throw (a literal line,
-        // queued as a pointer with no heap, inside a try that swallows any exception).
-        JobRec::AdmitResult r;
-        {
-            std::string pin;
-            bool        oom = false;
-            try {
-                pin = protocol_job_pin_path(fs, path_to_open);
-            } catch (const std::bad_alloc&) {
-                oom = true;
-            }
-            if (oom) {
-                try {
-                    send_line(out, "[MSG:WARN: Cannot run: out of memory]", true);
-                } catch (...) {}
-                CompletionMark::restore_after_refused_start(stripped_storage);  // 
-                return Error::IdleError;
-            }
-            r = JobRec::instance().admit(JobRec::Origin::Legacy, path_to_open, sys.state == State::Idle, a, JobRec::kNoMediaGen, pin.c_str());  // d3 J1
+        JobRec::AdmitResult r       = JobRec::AdmitResult::NoSlot;  // set by the install
+        auto                install = [&](const JobRec::LaunchSpec& spec, const char* recordPath) -> bool {
+            JobRec::Admission a;
+            r = JobRec::instance().admit(claim, JobRec::Origin::Legacy, recordPath, sys.state == State::Idle, a, spec);  // d3 J1
+            return r == JobRec::AdmitResult::Admitted;
+        };
+        const StartPrep::Outcome o = StartFw::start(claim, fs, parameter, JobRec::kNoMediaGen, install);
+        if (o == StartPrep::Outcome::Installed) {
+            return Error::Ok;  // installed: the protocol loop launches it
         }
-        if (r != JobRec::AdmitResult::Admitted) {
-            if (r == JobRec::AdmitResult::UploadReserved) {
-                log_info("Cannot run " << path_to_open << ": an upload is in progress");
-            } else if (r == JobRec::AdmitResult::MutationReserved) {
-                log_info("Cannot run " << path_to_open << ": the file is being changed");
-            }
-            CompletionMark::restore_after_refused_start(stripped_storage);  // 
-            log_to(out, "Busy");
-            return Error::IdleError;
+        if (o == StartPrep::Outcome::InstallRefused && r == JobRec::AdmitResult::MutationReserved) {
+            // The record's path (the request without its mark), still in this claim's scratch.
+            log_info("Cannot run " << StartFw::scratch().record << ": the file is being changed");
         }
-        // Final review, I1: from here to the open, an unwind ends this admission (J4, or J5
-        // once homing started) and clears the post-homing run it armed.
-        JobLaunch::UnwindGuard unwind(JobRec::instance(), a, PendingFileRun::clearIf);
-        return runAdmitted(fs, path_to_open, auth_level, out, a);
+        if (const char* text = StartPrep::lineText(o)) {
+            log_to(out, text);
+        }
+        return StartPrep::lineError(o);
     }
 
-    // The API start (ApiV2 handleStart): apiAccept already admitted the job,
-    // so this executes its handle and never re-admits (spec 5.1).
-    Error runFile(const char* fs, char* parameter,
-                  AuthenticationLevel auth_level, Channel& out, const JobRec::Admission& admitted) {
-        // Final review, I1: apiAccept already admitted it; any unwind before the open (the
-        // strip, a log line, the pending-run path) ends the admission. Only to the open: a
-        // throw in the reply after runFile returned leaves a launched job alone.
-        JobLaunch::UnwindGuard unwind(JobRec::instance(), admitted, PendingFileRun::clearIf);
-        std::string stripped_storage;
-        const char* path_to_open = nullptr;
-        Error       err          = prepareRun(fs, parameter, out, stripped_storage, path_to_open);
-        if (err != Error::Ok) {
-            return err;
-        }
-        return runAdmitted(fs, path_to_open, auth_level, out, admitted);
-    }
-
-    static Error runSDFile(char* parameter, AuthenticationLevel auth_level, Channel& out) {  // ESP220
-        return runFile("sd", parameter, auth_level, out);
+    static Error runSDFile(char* parameter, AuthenticationLevel auth_level, Channel& out, const JobRec::SlotClaim& claim) {  // ESP220
+        return runFile("sd", parameter, auth_level, out, claim);
     }
 
     // Used by js/controls.js
-    static Error runLocalFile(char* parameter, AuthenticationLevel auth_level, Channel& out) {  // ESP700
-        return runFile("", parameter, auth_level, out);
+    static Error runLocalFile(char* parameter, AuthenticationLevel auth_level, Channel& out, const JobRec::SlotClaim& claim) {  // ESP700
+        return runFile("", parameter, auth_level, out, claim);
     }
 
     static Error deleteObject(const char* fs, char* name, Channel& out) {
@@ -757,9 +679,6 @@ namespace WebUI {
     }
 
     static Error deleteLocalFile(char* parameter, AuthenticationLevel auth_level, Channel& out) {
-        if (localFsBusy(out)) {
-            return Error::AnotherInterfaceBusy;
-        }
         return deleteObject(localfsName, parameter, out);
     }
 
@@ -973,9 +892,6 @@ namespace WebUI {
         return renameObject(sdName, parameter, auth_level, out);
     }
     static Error renameLocalObject(char* parameter, AuthenticationLevel auth_level, Channel& out) {
-        if (localFsBusy(out)) {
-            return Error::AnotherInterfaceBusy;
-        }
         return renameObject(localfsName, parameter, auth_level, out);
     }
 
@@ -1072,7 +988,16 @@ namespace WebUI {
         return err;
     }
     static Error showLocalFSHashes(char* parameter, WebUI::AuthenticationLevel auth_level, Channel& out) {
-        for (const auto& [name, hash] : HashFS::localFsHashes) {
+        // A copy taken under the map's lock: nothing is logged while it is held. The copy allocates;
+        // out of memory answers FsFailedBusy, as the SD listing does, rather than reach the task.
+        std::map<std::string, std::string> snap;
+        try {
+            snap = HashFS::snapshot();
+        } catch (const std::bad_alloc&) {
+            log_error_to(out, "Cannot list the hashes: out of memory");
+            return Error::FsFailedBusy;
+        }
+        for (const auto& [name, hash] : snap) {
             log_info_to(out, name << ": " << hash);
         }
         return Error::Ok;
@@ -1082,15 +1007,9 @@ namespace WebUI {
         return copyDir("/localfs", "/sd/localfs", out);
     }
     static Error restoreLocalFS(char* parameter, AuthenticationLevel auth_level, Channel& out) {  // No ESP command
-        if (localFsBusy(out)) {
-            return Error::AnotherInterfaceBusy;
-        }
         return copyDir("/sd/localfs", "/localfs", out);
     }
     static Error migrateLocalFS(char* parameter, AuthenticationLevel auth_level, Channel& out) {  // No ESP command
-        if (localFsBusy(out)) {
-            return Error::AnotherInterfaceBusy;
-        }
         const char* newfs = parameter && *parameter ? parameter : "littlefs";
         if (strcmp(newfs, localfsName) == 0) {
             log_error("localfs format is already " << newfs);
@@ -1298,18 +1217,18 @@ namespace WebUI {
         new WebCommand("RESTART", WEBCMD, WA, NULL, "Bye", restart);
 
         new WebCommand(NULL, WEBCMD, WU, "ESP720", "LocalFS/Size", localFSSize);
-        new WebCommand("FORMAT", WEBCMD, WA, "ESP710", "LocalFS/Format", formatLocalFS);
+        new WebCommand("FORMAT", WEBCMD, WA, "ESP710", "LocalFS/Format", formatLocalFS, localFsWriteRefused);
         new WebCommand("path", WEBCMD, WU, "ESP701", "LocalFS/Show", showLocalFile);
         new WebCommand("path", WEBCMD, WU, "ESP700", "LocalFS/Run", runLocalFile);
         new WebCommand("path", WEBCMD, WU, NULL, "LocalFS/List", listLocalFiles);
 #if 0
         new WebCommand("path", WEBCMD, WU, NULL, "LocalFS/ListJSON", listLocalFilesJSON);
 #endif
-        new WebCommand("path", WEBCMD, WU, NULL, "LocalFS/Delete", deleteLocalFile);
-        new WebCommand("path", WEBCMD, WU, NULL, "LocalFS/Rename", renameLocalObject);
+        new WebCommand("path", WEBCMD, WU, NULL, "LocalFS/Delete", deleteLocalFile, localFsWriteRefused);
+        new WebCommand("path", WEBCMD, WU, NULL, "LocalFS/Rename", renameLocalObject, localFsWriteRefused);
         new WebCommand("path", WEBCMD, WU, NULL, "LocalFS/Backup", backupLocalFS);
-        (new WebCommand("path", WEBCMD, WU, NULL, "LocalFS/Restore", restoreLocalFS))->setLocalOnly();
-        (new WebCommand("path", WEBCMD, WU, NULL, "LocalFS/Migrate", migrateLocalFS))->setLocalOnly();
+        (new WebCommand("path", WEBCMD, WU, NULL, "LocalFS/Restore", restoreLocalFS, localFsWriteRefused))->setLocalOnly();
+        (new WebCommand("path", WEBCMD, WU, NULL, "LocalFS/Migrate", migrateLocalFS, localFsWriteRefused))->setLocalOnly();
         new WebCommand(NULL, WEBCMD, WU, NULL, "LocalFS/Hashes", showLocalFSHashes);
 
         new WebCommand("path", WEBCMD, WU, "ESP221", "SD/Show", showSDFile);

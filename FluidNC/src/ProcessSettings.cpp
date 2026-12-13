@@ -25,7 +25,13 @@
 #include "FileStream.h"           // FileStream()
 #include "FsMutate.h"             // SD mutation wrappers and the mutation reservation (spec 8.3)
 #include "UploadRefusalRules.h"  // configDumpAllowed (D3), uploadAllowed
-#include "JobRecord.h"            // hasNonTerminal ($XR refused while a job runs), UploadReservation
+#include "JobRecord.h"            // job record and slot
+#include "SlotClassRules.h"       // the line route (spec 2.2, 2.5)
+#include "MacroSlot.h"            // a macro's held claim (spec 2.4.1)
+#include "UsbJobs.h"              // $Job/Start, $Job/Status (spec 4.1, 4.2)
+#include "UsbInfo.h"              // $Api/Info (spec 7.2)
+#include "Machine/Macros.h"       // runMacroClaimed
+#include <optional>
 #include "MediaGen.h"             // BlindHandoff: XModem pauses polling (spec 6.2)
 #include "FileStreamRules.h"      // isSdPath: only an SD target reserves the card (PD10)
 #include "xmodem.h"               // xmodemReceive(), xmodemTransmit()
@@ -678,7 +684,10 @@ static Error macros_run(const char* value, WebUI::AuthenticationLevel auth_level
     if (value) {
         log_info("Running macro " << *value);
         size_t macro_num = (*value) - '0';
-        config->_macros->run_macro(macro_num);
+        if (!runMacroClaimed(macro_num)) {
+            log_error("Macro can only be used in idle state");
+            return Error::IdleError;
+        }
         return Error::Ok;
     }
     log_error("$Macros/Run requires a macro number argument");
@@ -687,25 +696,60 @@ static Error macros_run(const char* value, WebUI::AuthenticationLevel auth_level
 
 // The $XR command checker (true refuses it with error 8, IdleError). XModem is
 // the only file transfer over USB, telnet or websocket; like the v1 SD upload
-// it is refused while a job runs (owner decision 2026-10-02), which includes
-// the Idle moments inside one (a job record that is not yet terminal), not
-// only a state other than Idle, Alarm or ConfigAlarm.
+// it is refused while a job runs (owner decision 2026-10-02). The Idle moments
+// inside a job are excluded by the line's own slot claim (a Change/File claim
+// taken at dispatch, spec 2.4), so the checker reads the machine state only.
 static bool xmodemReceiveRefused() {
-    return !UploadRefusalRules::uploadAllowed(sys.state, JobRec::instance().hasNonTerminal());
+    // A $XR line read from a job's own file takes the job-file route (no claim of its own), so
+    // the slot is not enough: refuse while a job owns it.
+    return !UploadRefusalRules::uploadAllowed(sys.state) || JobRec::instance().slotInfo().owner == JobRec::SlotOwner::Job;
 }
+
+// Spec 6.2 (R3-2): while polling is paused, no card-detect edge is
+// seen, so this is a blind period. Its end belongs to the polling task
+// (Task 22 fix round 1): this task never polls the pins itself, which
+// would race the resumed poller and could run CardDetectPin's mount or
+// unmount on two cores at once. Leaving the scope, on every path a throw
+// included, first arms the handoff (detect_blind stays raised), then
+// resumes polling; the poller's next unpaused pass polls the pins once
+// and only then ends the blind period (Protocol.cpp polling_loop).
+//
+// L1 (spec 4.5): the pause takes effect only once the poller has acknowledged
+// it (pollingParked), so a pass already under way cannot still read the
+// transfer's channel (a receiver's CAN taken as Ctrl-X) or touch its queue
+// while XModem drains it. The wait is bounded; a pass is far shorter. When
+// the transfer ends, the channel's ingress goes back to line start: the bytes
+// classified before it belong to no line.
+struct XmodemPause {
+    MediaGen::BlindHandoff blind;  // blindEnter() here
+    Channel&               channel;
+    explicit XmodemPause(Channel& ch) : channel(ch) {
+        pollingParked = false;  // before the pause, so a stale acknowledgment cannot count
+        pollingPaused = true;
+        for (TickType_t waited = 0; !pollingParked.load() && waited < pdMS_TO_TICKS(100); ++waited) {
+            vTaskDelay(1);
+        }
+        if (!pollingParked.load()) {
+            // Debug only: a broadcast warning would go out on the transfer's channel.
+            log_debug("XModem: input polling did not park within 100 ms");
+        }
+    }
+    ~XmodemPause() {
+        blind.handOff();  // before polling resumes
+        channel.resetIngress();
+        pollingPaused = false;
+    }
+};
 
 static Error xmodem_receive(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
     if (!value || !*value) {
         value = "uploaded";
     }
-    // Spec 5.6, plan PD10: a transfer to the SD card reserves it before the
-    // file is opened and holds it until the file is closed and, on a failure,
-    // removed: this local is destroyed only when xmodem_receive returns, on
-    // every path (a throw included). While it is held no job is admitted. A
-    // LocalFS target takes none (xmodemReceiveRefused, PD1). Engaged only
-    // while held. The file is owned by outfile, declared after it, so on every
-    // way out, a throw included, the file is closed before the reservation is
-    // released. A small owner rather than std::unique_ptr: unique_ptr::reset's
+    // The transfer holds the slot through the $XR line's own dispatch claim
+    // (Change/File), which spans this whole call: no job is admitted meanwhile.
+    // The file is owned by outfile, declared after the scope, so on every way
+    // out, a throw included, the file is closed before the scope is released.
+    // A small owner rather than std::unique_ptr: unique_ptr::reset's
     // unqualified swap is ambiguous with the Arduino core's swap for
     // FileStream* (an xtensa GCC 8 build error).
     struct OwnedFile {
@@ -718,12 +762,10 @@ static Error xmodem_receive(const char* value, WebUI::AuthenticationLevel auth_l
         FileStream* operator->() const { return f; }
     };
     // Spec 8.3 (Task 30): the file's own mutation reservation, held from before
-    // the open until the file is closed and, on a failure, removed; declared
-    // between the two so it is released after the file is closed and before
-    // the card reservation. Its release drops the path's upload-cache entry.
-    std::optional<JobRec::UploadReservation> reservation;
-    std::optional<fsmut::WriteScope>         scope;
-    OwnedFile                                outfile;
+    // the open until the file is closed and, on a failure, removed. Its release
+    // drops the path's upload-cache entry.
+    std::optional<fsmut::WriteScope> scope;
+    OwnedFile                        outfile;
     try {
         const std::string canonical = canonicalPath(value, "");
         if (FileStreamRules::isReservedScratchName(canonical.c_str())) {
@@ -731,16 +773,6 @@ static Error xmodem_receive(const char* value, WebUI::AuthenticationLevel auth_l
             out.write(0x04);  // Cancel xmodem transfer with EOT
             log_info("XModem refused: " << canonical << " names a reserved scratch file");
             return Error::InvalidValue;  // ".part" names are firmware scratch (Task 6 fix round 1)
-        }
-        if (FileStreamRules::isSdPath(canonical.c_str())) {
-            reservation.emplace(JobRec::instance());
-            if (!reservation->held()) {
-                reservation.reset();
-                delay_ms(1000);   // Delay for FluidTerm to handle command echoing
-                out.write(0x04);  // Cancel xmodem transfer with EOT
-                log_info("XModem refused: a job or another upload holds the SD card");
-                return Error::IdleError;  // the busy refusal xmodemReceiveRefused() gives
-            }
         }
         scope.emplace(canonical.c_str());
         if (!scope->ok()) {
@@ -758,22 +790,7 @@ static Error xmodem_receive(const char* value, WebUI::AuthenticationLevel auth_l
     }
     int size;
     {
-        // Spec 6.2 (R3-2): while polling is paused, no card-detect edge is
-        // seen, so this is a blind period. Its end belongs to the polling task
-        // (Task 22 fix round 1): this task never polls the pins itself, which
-        // would race the resumed poller and could run CardDetectPin's mount or
-        // unmount on two cores at once. Leaving the scope, on every path a throw
-        // included, first arms the handoff (detect_blind stays raised), then
-        // resumes polling; the poller's next unpaused pass polls the pins once
-        // and only then ends the blind period (Protocol.cpp polling_loop).
-        struct XmodemPause {
-            MediaGen::BlindHandoff blind;  // blindEnter() here
-            XmodemPause() { pollingPaused = true; }
-            ~XmodemPause() {
-                blind.handOff();  // before polling resumes
-                pollingPaused = false;
-            }
-        } pause;
+        XmodemPause pause(out);
         xmodem_bytes_received = 0;
         bool oldCr    = out.setCr(false);
 
@@ -814,7 +831,7 @@ static Error xmodem_receive(const char* value, WebUI::AuthenticationLevel auth_l
         // partial/corrupt file so it cannot be listed, run, or flagged
         // "recent". A truncated on-SD copy reported as a good upload was the
         // err-26 "no axis words" root cause .
-        // Under the transfer's own reservation: never refused (spec 8.3).
+        // Under the transfer's own scope: never refused (spec 8.3).
         std::error_code ec;
         if (scope->covers(fname)) {
             scope->remove(ec);
@@ -864,7 +881,13 @@ static Error xmodem_send(const char* value, WebUI::AuthenticationLevel auth_leve
     }
     bool oldCr = out.setCr(false);
     log_info("Sending " << value << " via XModem");
-    int size = xmodemTransmit(&out, infile);
+    int size;
+    {
+        // Spec 4.5: polling stays paused for the whole transfer, so the
+        // receiver's CAN (0x18) is never taken as Ctrl-X.
+        XmodemPause pause(out);
+        size = xmodemTransmit(&out, infile);
+    }
     out.setCr(oldCr);
     delete infile;
     if (size >= 0) {
@@ -1136,6 +1159,17 @@ void make_user_commands() {
     new UserCommand("SS", "Startup/Show", showStartupLog, anyState);
 
     new UserCommand("RI", "Report/Interval", setReportInterval, anyState);
+    // $Job/Start (spec 4.1): local-only (ruling 15: a network channel or a macro is refused), and
+    // Exempt in SlotClassRules, so the dispatch takes no claim: its rows take the prep claim.
+    (new UserCommand(nullptr, "Job/Start", UsbJobs::start, anyState))->setLocalOnly();
+    // $Job/Status (spec 4.2): GET /api/v2/job's bytes on one [JOB:...] line; local-only as $Job/Start.
+    (new UserCommand(nullptr, "Job/Status", UsbJobs::status, anyState))->setLocalOnly();
+#ifdef ENABLE_WIFI
+    // $Api/Info (spec 7.2): GET /api/v2/info's full form with the identity, on one [INFO:...] line;
+    // local-only as $Job/*. Its fields are Wi-Fi glue (WebUI::ApiV2::fillInfo), so a build without
+    // Wi-Fi answers it as older firmware does (PR 8 ruling 8).
+    (new UserCommand(nullptr, "Api/Info", UsbInfo::info, anyState))->setLocalOnly();
+#endif
 
     new UserCommand("30", "FakeMaxSpindleSpeed", fakeMaxSpindleSpeed, notIdleOrAlarm);
     new UserCommand("32", "FakeLaserMode", fakeLaserMode, notIdleOrAlarm);
@@ -1173,14 +1207,93 @@ char* normalize_key(char* start) {
     return start;
 }
 
+SlotContext SlotContext::forChannel(Channel& ch) {
+    SlotContext              ctx;
+    const JobRec::Admission* adm = ch.jobAdmission();
+    if (adm && JobRec::instance().slotOwnedByJob(*adm)) {
+        ctx.jobFileLine = true;  // the running job's own file: its Job claim covers the line
+    } else if (const JobRec::SlotClaim* macro = ch.isMacroInput() ? MacroSlot::held() : nullptr) {
+        ctx.held = macro;  // a macro's line runs under the macro's one claim
+    } else {
+        ctx.who = JobRec::SlotWho::ofChannel(&ch, ch.slotGen());
+    }
+    return ctx;
+}
+
+SlotContext SlotContext::forRequest() {
+    SlotContext ctx;
+    ctx.who = JobRec::SlotWho::of(JobRec::SlotOwner::Request);
+    return ctx;
+}
+
+SlotContext SlotContext::under(const JobRec::SlotClaim& c) {
+    SlotContext ctx;
+    ctx.held = &c;
+    return ctx;
+}
+
+namespace {
+    // The claim one dispatched line runs under (spec 2.2): none (Read, Exempt, a job file's
+    // line), the caller's held claim, or its own, taken here. Its own claim is done when this
+    // goes out of scope, as the line returns; the protocol loop frees the slot once quiet.
+    class LineClaim {
+    public:
+        LineClaim(const SlotClass::Decision& d, const SlotContext& ctx) {
+            JobRec::Machine& m = JobRec::instance();
+            switch (SlotClass::route({ d.cls, ctx.jobFileLine, ctx.held != nullptr })) {
+                case SlotClass::Route::NoClaim:
+                    _own.emplace(JobRec::SlotClaim::none(m));
+                    _use = &*_own;
+                    break;
+                case SlotClass::Route::UseHeld:
+                    if (SlotClass::relabelToPrep(d.cls, m.slotInfo().label)) {
+                        m.relabelSlot(ctx.held->id(), JobRec::SlotLabel::Prep);  // K1
+                    }
+                    _use = ctx.held;
+                    break;
+                case SlotClass::Route::Claim:
+                    _own.emplace(JobRec::SlotClaim::forLine(m, ctx.who, d.label));
+                    _use     = &*_own;
+                    _refused = !_own->held();
+                    break;
+            }
+        }
+        bool                     refused() const { return _refused; }
+        const JobRec::SlotClaim& claim() const { return *_use; }
+
+    private:
+        std::optional<JobRec::SlotClaim> _own;
+        const JobRec::SlotClaim*         _use     = nullptr;
+        bool                             _refused = false;
+    };
+}
+
 // This is the handler for all forms of settings commands,
 // $..= and [..], with and without a value.
-Error do_command_or_setting(const char* key, char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
+Error do_command_or_setting(const char* key, char* value, WebUI::AuthenticationLevel auth_level, Channel& out, const SlotContext& ctx) {
     // If value is NULL, it means that there was no value string, i.e.
     // $key without =, or [key] with nothing following.
     // If value is not NULL, but the string is empty, that is the form
     // $key= with nothing following the = .  It is important to distinguish
     // those cases so that you can say "$N0=" to clear a startup line.
+
+    // The operation slot first (spec 2.2): the line's class decides whether it claims, and a
+    // refused claim is error:8 before any setting or command runs.
+    Command* cp = nullptr;
+    for (Command* c : Command::List) {
+        if ((strcasecmp(c->getName(), key) == 0) || (c->getGrblName() && strcasecmp(c->getGrblName(), key) == 0)) {
+            cp = c;
+            break;
+        }
+    }
+    const bool          isOledDump = !value && (strcasecmp(key, "OD") == 0 || strcasecmp(key, "OLED/Dump") == 0);
+    SlotClass::Decision decision   = cp           ? cp->slotDecision(value != nullptr)
+                                     : isOledDump ? SlotClass::ofCommand(SlotClass::find("OLED/Dump"), false)
+                                                  : SlotClass::ofKey(value != nullptr);
+    LineClaim           line(decision, ctx);
+    if (line.refused()) {
+        return Error::IdleError;
+    }
 
     // planner_blocks and stepping/segments size rings allocated once at boot;
     // the planner and stepper wrap indices with the live value, so changing it
@@ -1272,17 +1385,23 @@ Error do_command_or_setting(const char* key, char* value, WebUI::AuthenticationL
     // If we did not find a setting, look for a command.  Commands
     // handle values internally; you cannot determine whether to set
     // or display solely based on the presence of a value.
-    for (Command* cp : Command::List) {
-        if ((strcasecmp(cp->getName(), key) == 0) || (cp->getGrblName() && strcasecmp(cp->getGrblName(), key) == 0)) {
-            if (access_refused(cp, true, value, auth_level, out)) {
-                return Error::AuthenticationFailed;
-            }
-            return cp->action(value, auth_level, out);
+    if (cp) {  // found before the claim, above
+        if (access_refused(cp, true, value, auth_level, out)) {
+            return Error::AuthenticationFailed;
         }
+        // $RM off the protocol task (an HTTP request: [ESP] over /command, or [ESP401]P=Macros/Run
+        // under the request's claim) would start a macro on wifi_task, and MacroSlot's one static
+        // claim belongs to the protocol task: refused as busy, with MacroSlot untouched. USB/UART
+        // $RM, the channel trigger and the macro pins are unchanged.
+        if (!protocol_on_protocol_task() && strcasecmp(cp->getName(), "Macros/Run") == 0) {
+            log_error("Macro cannot be started from a web request");
+            return Error::IdleError;
+        }
+        return cp->action(value, auth_level, out, line.claim());
     }
 
     // Developer-only command, dispatched by name so it holds no RAM until invoked.
-    if (!value && (strcasecmp(key, "OD") == 0 || strcasecmp(key, "OLED/Dump") == 0)) {
+    if (isOledDump) {
         return dump_oled(out);
     }
 
@@ -1312,7 +1431,7 @@ Error do_command_or_setting(const char* key, char* value, WebUI::AuthenticationL
     return Error::InvalidStatement;
 }
 
-Error settings_execute_line(char* line, Channel& out, WebUI::AuthenticationLevel auth_level) {
+Error settings_execute_line(char* line, Channel& out, WebUI::AuthenticationLevel auth_level, const SlotContext& ctx) {
     remove_password(line, auth_level);
 
     char* value;
@@ -1344,7 +1463,7 @@ Error settings_execute_line(char* line, Channel& out, WebUI::AuthenticationLevel
     // NULL - [ESPxxx] with nothing after ]
     // empty string - $xxx= with nothing after
     // non-empty string - [ESPxxx]yyy or $xxx=yyy
-    return do_command_or_setting(key, value, auth_level, out);
+    return do_command_or_setting(key, value, auth_level, out, ctx);
 }
 
 void settings_execute_startup() {
@@ -1370,13 +1489,19 @@ Error execute_line(char* line, Channel& channel, WebUI::AuthenticationLevel auth
     if (line[0] == 0) {
         return Error::Ok;
     }
+    const SlotContext ctx = SlotContext::forChannel(channel);
     // User '$' or WebUI '[ESPxxx]' command
     if (line[0] == '$' || line[0] == '[') {
-        return settings_execute_line(line, channel, auth_level);
+        return settings_execute_line(line, channel, auth_level, ctx);
     }
     // Everything else is gcode. Block if in alarm or jog mode.
     if (sys.state == State::Alarm || sys.state == State::ConfigAlarm || sys.state == State::Jog) {
         return Error::SystemGcLock;
+    }
+    // A G-code line claims the slot (spec 2.2); a refusal is error:8.
+    LineClaim claim(SlotClass::ofGcodeLine(), ctx);
+    if (claim.refused()) {
+        return Error::IdleError;
     }
     Error result = gc_execute_line(line);
     if (result != Error::Ok) {

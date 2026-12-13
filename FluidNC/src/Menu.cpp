@@ -818,21 +818,37 @@ void Menu::set_recent_file(char *path, bool from_upload) {
     }
 }
 
-// Store path and filename of file we're running
+// The SD-relative form of a canonical SD path ("/sd/a.nc" -> "/a.nc"); any other path as is.
+static const char* sd_relative(const char* path) {
+    return std::strncmp(path, "/sd/", 4) == 0 ? path + 3 : path;
+}
+
+// Store path and filename of the file we're running (canonical). The new strings are built
+// outside the lock and swapped in under it; the old ones are freed after it.
 void Menu::set_completed_file(const char *path) {
     if (!path) {
         path = "";
     }
-    _completed_file_path = path;
-    // strrchr returns nullptr when there is no '/'; fall back to the whole
-    // path as the name rather than dereferencing nullptr + 1.
-    const char* slash    = strrchr(path, '/');
-    _completed_file_name = slash ? slash + 1 : path;
-    log_info("Completed path set to " << path);
+    // The name follows the last '/'; with none, the whole path (never nullptr + 1).
+    const char* slash = strrchr(path, '/');
+    std::string newPath(path);
+    std::string newName(slash ? slash + 1 : path);
+    {
+        std::lock_guard<std::mutex> lk(_completed_lock);
+        _completed_file_path.swap(newPath);
+        _completed_file_name.swap(newName);
+    }
+    log_info("Completed path set to " << sd_relative(path));
 }
-void Menu::set_completed_file_from_recent() {
-    _completed_file_path = _recent_file_path;
-    _completed_file_name = _recent_file_name;
+
+std::string Menu::get_completed_file_path() {
+    std::lock_guard<std::mutex> lk(_completed_lock);
+    return _completed_file_path;
+}
+
+std::string Menu::get_completed_file_name() {
+    std::lock_guard<std::mutex> lk(_completed_lock);
+    return _completed_file_name;
 }
 
 Menu::PostrunState Menu::compute_postrun_state() {
@@ -844,15 +860,21 @@ Menu::PostrunState Menu::compute_postrun_state() {
         return st;
     }
 
-    std::string j = _completed_file_path;  // copy
+    std::string j;  // a copy under the leaf lock, released before the arena lock below
+    {
+        std::lock_guard<std::mutex> lk(_completed_lock);
+        j = _completed_file_path;
+    }
     if (j.empty()) {
         return st;
     }
-    // Normalize to the table's base-relative form: drop a leading "/sd" if present.
-    const char* rel = j.c_str();
-    if (std::strncmp(rel, "/sd", 3) == 0 && (rel[3] == '/' || rel[3] == '\0')) {
-        rel += 3;
+    // The table's card-relative form: the canonical path without its "/sd" mount. Every
+    // completed path is canonical, so a card directory named sd is never stripped. A LocalFS
+    // path is not on the card: it resolves to nothing.
+    if (std::strncmp(j.c_str(), "/sd/", 4) != 0) {
+        return st;
     }
+    const char* rel = j.c_str() + 3;
 
     // Hold the arena lock across the whole multi-step read — id-resolution through the
     // value copy-out into st — per SDFileTable::mutex()'s contract, so the poller core
@@ -870,10 +892,11 @@ Menu::PostrunState Menu::compute_postrun_state() {
 
     sdfiles::EntryId n = sdfiles::nextRunFile(_sd_table, dir, jId);
     if (n != sdfiles::kInvalidEntry) {
-        // Only advertise Run Next if we can also produce a launchable path. If fullPath
-        // fails (path too long or too deep), treat it as "no next file".
+        // Only advertise Run Next if we can also produce a launchable path: marked
+        // directories keep their ✓ or ✗ (the real on-disk path), the unmarked leaf is
+        // bare. If it fails (path too long or too deep), treat it as "no next file".
         char pathbuf[LIST_NAME_MAX_PATH];
-        if (_sd_table.fullPath(n, pathbuf, sizeof(pathbuf), /*includeCompletionMark=*/false)) {
+        if (_sd_table.launchPath(n, pathbuf, sizeof(pathbuf))) {
             char nm[sdfiles::kMaxNameLen + 1];
             _sd_table.copyName(n, nm, sizeof(nm));
             st.show_run_next = true;

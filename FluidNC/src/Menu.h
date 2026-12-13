@@ -81,6 +81,11 @@ private:
     std::string _recent_file_path;
     std::string _recent_file_name;
     bool _recent_file_is_new_upload;
+    // The completed file (canonical, "/sd/..." for SD): written on the protocol task (a start's
+    // open, the finish) and on the poller (InputFile's end), read by the OLED on the poller
+    // (codex-verify #6). _completed_lock guards both strings; it is a leaf: nothing else is
+    // locked, logged or blocked on while it is held.
+    std::mutex  _completed_lock;
     std::string _completed_file_path;
     std::string _completed_file_name;
     bool _last_file_succeeded = true;
@@ -148,10 +153,11 @@ public:
     void set_recent_file(char *path, bool from_upload = false);
     std::string get_recent_file_path() { return _recent_file_path; }
     std::string get_recent_file_name() { return _recent_file_name; }
+    // The file a job ran, canonical ("/sd/dir/x.nc"; a LocalFS path as is), so a card directory
+    // named sd is never taken for the mount. Logged SD-relative ("Completed path set to /dir/x.nc").
     void set_completed_file(const char *path);
-    std::string get_completed_file_path() { return _completed_file_path; }
-    std::string get_completed_file_name() { return _completed_file_name; }
-    void set_completed_file_from_recent();
+    std::string get_completed_file_path();  // a copy, under _completed_lock
+    std::string get_completed_file_name();  // a copy, under _completed_lock
 
     // Render-ready end-of-job state, computed from the arena marks at call time.
     struct PostrunState {

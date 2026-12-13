@@ -6,6 +6,7 @@
 #ifdef ENABLE_WIFI
 
 #    include "../ApiV2Rules.h"
+#    include "../JobRecord.h"
 #    include "../Pairing/HttpGate.h"
 #    include "../Pairing/HttpRules.h"
 #    include "../Pairing/PairRoutes.h"
@@ -42,7 +43,13 @@ namespace WebUI {
                 std::string       kid() override { return service().kid(); }
                 void              withBook(const std::function<void(FlowBook&)>& fn) override { service().withBook(fn); }
                 Tx                addFromFlow(Record&& r, const std::function<Tx(FlowBook&)>& precommit, const std::function<void(FlowBook&, Tx)>& settle) override {
-                    return service().addFromFlow(std::move(r), precommit, settle);
+                    // The only write a pairing route makes takes the slot, here and only here
+                    // (spec 2.4): start, key, cancel and a finish poll write nothing and never
+                    // claim. A claim that is not held still goes to the service, whose guarded
+                    // transaction settles Refused (pair_failed not_idle). The claim ends with
+                    // this call, before the reply is sent.
+                    JobRec::SlotClaim claim(JobRec::instance(), JobRec::SlotWho::of(JobRec::SlotOwner::Request), JobRec::SlotLabel::Pairing);
+                    return service().addFromFlow(std::move(r), precommit, settle, claim);
                 }
             };
 
@@ -63,9 +70,9 @@ namespace WebUI {
                 if (Gate::Refused == gate(*s, nullptr, nullptr)) {
                     return;
                 }
-                DevicePorts ports;
                 // PROTOCOL 11.17 steps 1 and 2 first: the CSRF header, then the
                 // rate limit, before the body or any other header is read.
+                DevicePorts       ports;
                 PairRoutes::Reply rep { 0, "" };
                 if (!PairRoutes::admit(ApiV2Rules::apiHeaderOk(s->header("X-Bantam-Api").c_str()),
                                        static_cast<uint32_t>(s->client().remoteIP()),

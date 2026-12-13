@@ -63,11 +63,13 @@ bool removeEntryByPath(SDFileTable& t, const char* relPath);
 // match.
 bool removeSubtreeByPath(SDFileTable& t, const char* relPath);
 
-// Applies a completion mark/unmark to the arena after the on-disk rename.
+// Applies a mark rename to the arena after the on-disk rename.
 //   sourceRel : the entry being transitioned, by its PRE-transition path
-//               (mark: "/init.gcode" [incomplete]; unmark: "/✓init.gcode" [completed]).
-//   destRel   : the post-transition path; its leaf ✓-prefix gives the new completed state
-//               (mark: "/✓init.gcode" -> completed; unmark: "/init.gcode" -> incomplete).
+//               ("/init.gcode", "/✓init.gcode" or "/✗init.gcode").
+//   destRel   : the post-transition path; its leaf's exact mark (none, ✓ or ✗) is the
+//               entry's new mark ("/✗init.gcode" -> Skipped; "/init.gcode" -> None).
+// The twin is the live entry at destRel with that exact mark; it is removed. A sibling
+// with another mark is untouched.
 // Returns true iff an entry was removed (the index changed and the caller should rebuild).
 // Twin resolution is unconditional: the arena determines whether a same-canonical twin
 // must be collapsed; disk state is not consulted.

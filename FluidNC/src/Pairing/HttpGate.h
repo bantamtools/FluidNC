@@ -25,6 +25,20 @@ namespace Pairing {
 
     enum class Gate { Allow, Refused };
 
+    // The URL query argument `name` where the core keeps it, borrowed, never
+    // copied (WebServer::arg returns a String copy, which can fail to
+    // allocate under heap pressure and read as empty): the first of the
+    // core's indexed arguments with that name, or null when none has it. The
+    // key must be `name` exactly, length included (HttpRules::queryKeyIs): a
+    // key decoded from "token%00x" is not `token`.
+    // `count` is set to how many of them carry the name, so a caller can
+    // refuse a repeated key. For GET and HEAD the indexed arguments are the
+    // URL query only (a form field cannot shadow it, as arg(name) would let
+    // one). A key with no '=' never reaches them: the core drops it while
+    // parsing (Parsing.cpp _parseArguments). Valid until the next request.
+    // Any mode.
+    const String* queryArgRef(WebServer& s, const char* name, int& count);
+
     // In a route handler, first. On refusal it has sent the 401 or 400
     // itself and the handler must return without doing anything else.
     // bodyHashHexOrNull: null lets the gate choose the body hash from the
@@ -44,6 +58,10 @@ namespace Pairing {
     // verified (a URL argument named "plain" is never taken for it). Valid
     // until the next request. Any mode.
     const String* plainBody(WebServer& s);
+
+    // The request's plain body was cut short by the core (a NUL in it):
+    // HttpRules::plainBodyCut applied to the core's arguments. Any mode.
+    bool plainBodyCut(WebServer& s);
 
     // What a handler reads as its "plain" body (HttpRules::plainSource), or
     // null when there is none:

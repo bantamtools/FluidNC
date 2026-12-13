@@ -74,4 +74,7 @@ std::map<Error, const char*> ErrorNames = {
     { Error::ConfigurationInvalid, "Configuration is invalid. Check boot messages for ERR's." },
     { Error::UploadFailed, "File Upload Failed" },
     { Error::DownloadFailed, "File Download Failed" },
+    { Error::JobIdConflict, "Job ID used for another job" },
+    { Error::BootChanged, "Baseline is from an earlier power-on" },
+    { Error::HistoryUnavailable, "Job history unavailable" },
 };

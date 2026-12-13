@@ -58,6 +58,13 @@ namespace HttpRules {
     // hashes the body where the core keeps it instead of copying it out.
     bool isPlainBody(const std::string& lastName, size_t lastLen, long contentLength);
 
+    // A plain body the core cut short (L1, spec 4.5): it builds its "plain"
+    // argument with String(char*), so a body holding a NUL arrives as its
+    // prefix. True when the headers classify the body as Plain and the last
+    // argument is not a "plain" of the whole Content-Length. The handler
+    // refuses such a request instead of running the prefix, in either mode.
+    bool plainBodyCut(BodyKind kind, const std::string& lastName, size_t lastLen, long contentLength);
+
     // Which bytes a handler (/command, the v2 JSON routes) reads as its
     // "plain" body. hasView: the request has a plain body the gate can hash
     // (HttpGate.h, plainBody). hasNamed: the core's hasArg("plain").
@@ -75,6 +82,10 @@ namespace HttpRules {
     // Same names and values in the same order.
     bool sameArgs(const std::vector<Bts1::Arg>& a, const std::vector<Bts1::Arg>& b);
 
+    // A query argument's key is `name` exactly: same length, same bytes. A key holding a NUL
+    // (urlDecode of "%00") is never a shorter name. Null key or name: false.
+    bool queryKeyIs(const char* key, size_t key_len, const char* name);
+
     // Lowercase hex SHA-256.
     std::string sha256Hex(const std::string& data);
     std::string sha256Hex(const uint8_t* data, size_t len);
@@ -83,9 +94,10 @@ namespace HttpRules {
     std::string pairRequiredJson(const std::string& kid, const std::string& bootId);
     std::string staleCtrJson(const std::string& kid, const std::string& bootId, uint64_t lastCtr);
     std::string badRequestJson();
-    // The unsigned /api/v2/info while enforcing.
+    // The unsigned /api/v2/info while enforcing. Members, in order: fw, proto, kid, boot_id, api_enabled,
+    // auth, pair_open, mode, pair_flows (no features, spec 8). apiEnabled is Bantam/ApiV2Enable (spec 7.1).
     std::string minimalInfoJson(const std::string& fw, const std::string& kid, const std::string& bootId, bool enforcing, bool pairOpen,
-                                bool codeFlow);
+                                bool codeFlow, bool apiEnabled);
 
     // The whole decision for one request while enforcing.
     struct GateInput {

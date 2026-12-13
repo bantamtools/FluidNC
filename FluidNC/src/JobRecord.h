@@ -11,13 +11,17 @@
 // restored at boot, and no transition makes a store call. A reboot starts
 // with an empty ring, an empty seen-ID set and a new boot id.
 //
-// Every file run, whatever its origin, gets one record and one token. The
-// hooks are one-line calls at the firmware sites named in spec 4.9; each is a
-// single transition under the platform's critical section and is a no-op when
-// the record is not in that row's From set.
+// Every file run, whatever its origin, gets one record and one token, and takes
+// a ring slot (spec 1.3 item 2): the ring holds the last kRingSize jobs of this
+// boot, of every origin. The hooks are one-line calls at the firmware sites
+// named in spec 4.9; each is a single transition under the platform's critical
+// section and is a no-op when the record is not in that row's From set.
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+
+#include "MarkKind.h"  // JobRec::RemovedMark
+#include "Types.h"  // ::State, the system state the operation slot's release reads
 
 namespace JobRec {
 
@@ -40,9 +44,11 @@ enum class State : int8_t {
 bool        isTerminal(State s);
 const char* stateName(State s);  // ledger 1.4 strings: "accepted" ... "cancelled"; None -> nullptr
 
-enum class Origin : int8_t { Api = 0, Legacy = 1, Menu = 2 };         // "api" | "legacy" | "menu"
+enum class Origin : int8_t { Api = 0, Legacy = 1, Menu = 2, Usb = 3 };  // "api" | "legacy" | "menu" | "usb"
 enum class CancelOrigin : int8_t { None = 0, Api = 1, Machine = 2 };  // null | "api" | "machine"
 enum class ErrCode : int8_t { None = 0, OpenFailed, OpenFailedAfterHoming, HomingFailed, SdReadError, Alarm };
+// Machine::findBySeq's answer (spec 5.1 rows 3 to 6).
+enum class SeqFind : int8_t { Found, OtherBoot, NotIssued, Evicted };
 
 constexpr int32_t kAlarmNone = 0, kAlarmAbortCycle = 3, kAlarmHomingFailReset = 6;
 constexpr size_t  kRingSize = 8;
@@ -50,16 +56,45 @@ constexpr size_t  kRingSize = 8;
 // refuse (busy) rather than wrap into a token issued earlier this boot.
 constexpr uint32_t kSeqMax = UINT32_MAX;
 
-// Seen-ID set (spec 4.2): the last kSeenIds API attempts admitted this boot, RAM only, never
-// persisted. An entry is the 16-byte client_job_id and the first 8 bytes of the sha256 (all
-// zero if an admitted start somehow carried no sha256; API starts always do).
+// Seen-ID set (spec 4.2, 4.1): the last kSeenIds admitted IDs, API and USB, of this boot, RAM
+// only, never persisted. An entry is the 16-byte client_job_id and an 8-byte digest: for an API
+// start the first 8 bytes of the file's sha256 (all zero if an admitted start somehow carried
+// none; API starts always do), for a USB start the first 8 bytes of SHA-256(path as sent). Each
+// entry is tagged with its origin in a parallel array (SeenTag), so SeenEntry keeps its layout.
 constexpr size_t kSeenIds = 64;
 struct SeenEntry {
     uint8_t id[16];
     uint8_t digest[8];
 };
 static_assert(sizeof(SeenEntry) == 24, "seen-ID entry is 24 bytes");
-enum class Seen : int8_t { Unknown, SameDigest, OtherDigest };
+// OtherOrigin: the ID is in the set under the other tag (PR 7 ruling 7), whatever the digest. An
+// API digest and a USB digest are not comparable.
+enum class Seen : int8_t { Unknown, SameDigest, OtherDigest, OtherOrigin };
+// The origin a seen-ID entry was admitted under.
+enum class SeenTag : uint8_t { Api = 0, Usb = 1 };
+
+// Machine::lookupClientJobId's answer: the three facts of a by-UUID read, from one section.
+struct IdLookup {
+    bool found     = false;          // the live record or a ring entry has the id (copied out)
+    Seen seen      = Seen::Unknown;  // the seen-ID entry for the id, looked up as seen() does with a zero digest
+    bool saturated = false;          // idsSaturated()
+};
+
+// Spec 4.1 rows 1b-1g (1a is the caller's parse; Malformed answers a query it should have refused).
+enum class UsbRow : uint8_t { Malformed, BootChanged, BaselineAhead, Replay, IdConflict, HistoryUnavailable, Busy, Claimed };
+// What Machine::usbStartRows reads: the start's baseline, its ID and its path digest.
+struct UsbStartQuery {
+    uint64_t       boot_id;        // the baseline's
+    uint32_t       seq;            // the baseline's; 0: no job admitted this power-on
+    const char*    client_job_id;  // lowercase canonical, not nil
+    const uint8_t* digest;         // 8 bytes: SHA-256(path as sent)[0:8]
+};
+// What Machine::admitUsb installs beside admit's record.
+struct UsbStart {
+    const char*    client_job_id;
+    const uint8_t* digest;  // 8 bytes, as the query's
+    uint32_t       size;    // the stat's
+};
 
 // "<16 lowercase hex boot_id>-<decimal uint32 seq>": the longest token, without its NUL. One
 // width everywhere (final review, M): Record::token, ControlCmd::token, QueuedControl::token,
@@ -120,10 +155,7 @@ struct ApiStart {
     const char*    path;
     uint32_t       size;
     const uint8_t* sha256;
-    uint32_t       media_gen = 0;  // the card generation the start was checked against (spec 6.2, 8.4); kNoMediaGen: none
-    // The file execute will open, in canonical VFS form ("/sd/<name>", spec 8.3): the path pin.
-    // Null or not on the SD card: no pin.
-    const char* pin_path = nullptr;
+    // The card generation and the path pin come from the start's LaunchSpec (spec 2.7 step 2).
     // Machine::mutationEpoch() as read before the cache lookup (spec 8.3): apiAccept refuses
     // (MutationReserved) when an invalidation or a reservation release has happened since.
     uint32_t mutation_epoch = 0;
@@ -184,13 +216,10 @@ struct Admission {
     uint32_t seq = 0;
 };
 
-// What execute re-checks before opening (spec 8.4), for an API start only: the card
-// generation and the size the start's cache proof vouched for. media_gen protects
-// the upload cache, not file handles (spec 6.2; D11 keeps main's card-removal
-// behaviour for other jobs), so a Menu or Legacy admission records neither check
-// (has_media and has_size false) and its execute checks currency only. has_media is
-// also false for an API start whose file is not on the SD card, or that carried
-// kNoMediaGen.
+// What execute re-checks before opening (spec 8.4): the card generation the start's
+// step 2 read (spec 2.7), for every SD start whatever its origin (has_media), and, for an
+// API start only, the size its cache proof vouched for (has_size). A LocalFS start records
+// no media check.
 struct Fingerprint {
     uint32_t media_gen = 0;
     uint32_t size      = 0;
@@ -198,9 +227,43 @@ struct Fingerprint {
     bool     has_media = false;
 };
 
-// The media_gen an admission passes when it has none to record (every Menu and
-// Legacy launch). MediaGen::current() starts at 1, so 0 is never a real generation.
+// The media_gen of a launch with no medium to record (a LocalFS launch).
+// MediaGen::current() starts at 1, so 0 is never a real generation.
 constexpr uint32_t kNoMediaGen = 0;
+
+// The launch state (spec 2.7 step 3, 3.1): what a start's step 2 prepared, installed with its
+// admission in the same critical section. RAM only, fixed buffers, copied with memcpy.
+constexpr size_t kLaunchPathMax = 264;  // a 255-byte name plus the longest mount prefix, "/littlefs" (ruling 6)
+enum class LaunchFs : uint8_t { LocalFs = 0, Sd = 1 };
+using RemovedMark = MarkKind;  // the mark step 2 removed (ruling 2: one mark kind, MarkKind.h)
+// OpenAfterHome: homing ended (Homing::done, which may run on wifi_task while it pumps events);
+// only the protocol loop takes it and opens (final review F2).
+enum class LaunchPhase : uint8_t { None = 0, Ready, AwaitingHome, OpenAfterHome };
+struct LaunchSpec {                       // what step 2 prepared; copied into the launch state at install
+    char        path[kLaunchPathMax + 1];  // canonical: "/sd/..." or "/littlefs/..."
+    LaunchFs    fs;
+    RemovedMark removed;
+    uint32_t    media_gen;  // the generation read under the lock in step 2; kNoMediaGen for LocalFs
+};
+// A copy of the launch state, for host tests and the debug report.
+struct LaunchView {
+    LaunchPhase phase;
+    Admission   handle;
+    LaunchSpec  spec;
+    bool        plottingBegan;
+};
+// What the protocol loop takes from the launch state (spec 2.7 step 4): the handle and what step 2
+// prepared. About 280 bytes: a static scratch in firmware, never a local on a tight stack.
+struct LaunchTicket {
+    Admission  handle;
+    LaunchSpec spec;
+};
+// takeLaunch's answer. None: no Ready launch. Dropped: a Ready launch whose handle is stale or
+// whose record left Accepted; its phase is now None. Abandoned (ruling 18): the machine was not
+// Idle; the record ended open_failed (J4). Open: open the file now. Home: home first; the phase
+// is AwaitingHome until homing ends. takeOpenAfterHome answers None, Dropped, Abandoned (not Idle:
+// the record ended as the open after homing, J5) or Open.
+enum class LaunchTake : uint8_t { None, Dropped, Abandoned, Open, Home };
 
 // What execute observed immediately before the open (spec 8.4), read outside the
 // critical section: MediaGen::current(), and the size of the file the open will use.
@@ -215,12 +278,93 @@ struct ExecCheck {
 // size differs from the admitted fingerprint; the record was ended open_failed.
 enum class ExecResult : int8_t { Ok, Stale, Mismatch };
 
-// ApiOrigin: admit() was called with Origin::Api. The API start goes only
-// through apiAccept, so admit never makes one.
-// UploadReserved: an upload holds the card (spec 5.6). JobActive also covers teardownPending().
+// ApiOrigin: admit() was called with Origin::Api or Origin::Usb, an origin with its own install:
+// apiAccept, admitUsb. admit never makes one.
+// JobActive also covers teardownPending().
 // MutationReserved: a granted mutation reservation covers the path (spec 8.3); answered as the
 // existing busy refusal.
-enum class AdmitResult : int8_t { Admitted, MachineNotIdle, JobActive, ApiOrigin, UploadReserved, MutationReserved };
+// NoSlot (spec 2.7 step 1): the caller's claim is not the held slot (refused, freed or converted);
+// answered as the existing busy. Checked after the other busy refusals, so they keep their result.
+// Changed (spec 2.7 step 3): since the claim or step 2, the reset epoch moved, a reboot became
+// pending, or (an SD start) the card generation moved or a blind period is open; answered busy.
+// Checked after NoSlot and before the pin and epoch checks.
+// InvalidId (admitUsb only): the USB start's client_job_id or digest cannot key the seen-ID set (its
+// rows refuse that as Malformed first). Refused before the section: nothing is spent.
+enum class AdmitResult : int8_t { Admitted, MachineNotIdle, JobActive, ApiOrigin, MutationReserved, NoSlot, Changed, InvalidId };
+
+// The operation slot (spec 2.1-2.3): at most one operation runs at a time. RAM only, never
+// persisted. Every claim, release and query is one critical section of Machine. A claim is
+// made only from Free; its holder marks it done when its own work has returned, and the
+// protocol loop frees it (releaseSlotIfQuiet) once the machine is quiet as well.
+enum class SlotOwner : uint8_t { Free = 0, Job, Channel, Request, Menu, Card, Startup };
+enum class SlotLabel : uint8_t { None = 0, Setting, Gcode, File, Upload, Pairing, Menu, Prep, Macro, WifiSetup, Startup };
+const char* slotOwnerName(SlotOwner o);  // "free" "job" "channel" "request" "menu" "card" "startup"
+const char* slotLabelName(SlotLabel l);  // "" "setting" "gcode" "file" "upload" "pairing" "menu" "prep" "macro" "wifi_setup" "startup"
+
+// Who asks for the slot. A Channel owner is the channel object and its slot generation
+// (Channel::slotGen()), so a channel that was retired and replaced at the same address is
+// another owner. A Job owner is never asked for: admission converts a held claim (Task 7).
+struct SlotWho {
+    SlotOwner   owner   = SlotOwner::Free;
+    const void* channel = nullptr;  // SlotOwner::Channel only
+    uint32_t    gen     = 0;        // SlotOwner::Channel only: Channel::slotGen()
+    static SlotWho ofChannel(const void* ch, uint32_t gen) {
+        SlotWho w;
+        w.owner   = SlotOwner::Channel;
+        w.channel = ch;
+        w.gen     = gen;
+        return w;
+    }
+    static SlotWho of(SlotOwner o) {  // Request, Menu, Card, Startup
+        SlotWho w;
+        w.owner = o;
+        return w;
+    }
+};
+
+// The machine states the slot may be freed in: Idle, Alarm, ConfigAlarm, CheckMode.
+bool slotStateQuiet(::State s);
+
+// What the protocol loop observed, outside the critical section, before releaseSlotIfQuiet.
+// A launch waiting is not sampled here: the slot's done reads the launch state under the lock.
+struct SlotQuiet {
+    bool    plannerEmpty;  // plan_get_current_block() == nullptr
+    bool    eventsEmpty;   // uxQueueMessagesWaiting(event_queue) == 0
+    ::State state;         // sys.state; "quiet" is slotStateQuiet(state), "idle" is State::Idle
+};
+
+// What the protocol loop takes at the finish (spec 9.5, 2.3, K6): the job's end, copied out of the
+// record's critical section so the mark is renamed after it. About 285 bytes: a static in
+// firmware, never a local on a tight stack.
+struct FinishTicket {
+    Admission  handle;   // the job's: the launch's handle (the launch state is kept until release); {} when none
+    State      outcome;  // the latched outcome written, or the K6 end state
+    bool       mark;     // write ✓: Finished, marking on, outcome Succeeded or SucceededNoMarker, the launch on SD
+    LaunchSpec spec;     // the launch's canonical path and generation (spec 9.5); zeroed when no launch state matches
+};
+// None: nothing ended. Finished: the latched outcome was written (Idle, drained). AlarmEnded (K6,
+// ruling 6): the machine is quiet in Alarm or ConfigAlarm and the job was ended with no mark.
+enum class FinishTake : uint8_t { None, Finished, AlarmEnded };
+
+struct SlotInfo {
+    SlotOwner owner;
+    SlotLabel label;
+    bool      done;            // stored: a Job owner's done is computed only at release
+    bool      startupPending;  // the startup lines wait for the slot (K5)
+};
+
+// NotHeld: the slot was Free. Held: not done or not quiet; nothing changed. Freed: the slot is
+// Free. FreedForStartup: freed, and a deferred Startup claim was installed in its place.
+enum class SlotRelease : uint8_t { NotHeld, Held, Freed, FreedForStartup };
+
+// The release's first phase (F3): the held claim the loop may free, taken under the lock only
+// when its owner is already done. `id` 0 means no candidate. `arm` is the claim's arming count,
+// which a renewal bumps, so a claim renewed (and done again) after the candidate was taken is
+// not the same candidate.
+struct SlotCandidate {
+    uint32_t id  = 0;
+    uint32_t arm = 0;
+};
 
 struct Platform {  // all members may be null (host, pre-boot)
     void (*enter)();  // critical section around every transition
@@ -230,12 +374,19 @@ struct Platform {  // all members may be null (host, pre-boot)
 
 // MutationReserved: a granted mutation reservation covers pin_path, or the mutation epoch moved
 // since the start read it (spec 8.3); answered as the existing 409 busy.
-enum class AcceptResult : int8_t { Accepted, NotIdle, UploadReserved, MutationReserved };
+// NoSlot: as AdmitResult::NoSlot, answered as the existing 409 busy.
+// Changed: as AdmitResult::Changed, answered as the existing 409 busy.
+// IdSeen (spec 4.1, PR 7 ruling 8): the start's client_job_id is in the seen-ID set under any tag,
+// so another install of it (a USB job, on the protocol task) came after the start's step 0.
+// Checked after NoSlot and before Changed; nothing changes. handleJobs re-runs the ID rows.
+enum class AcceptResult : int8_t { Accepted, NotIdle, MutationReserved, NoSlot, Changed, IdSeen };
 
 // Result of an API cancel: what the adapter must do after the record moved.
 // NotCurrent: the token does not name the live record (it ended, and another
 // may have been admitted, since the cancel was decided); nothing changed.
 enum class CancelAction : int8_t { None, ClearPendingRun, Reset, NotCurrent };
+
+class SlotClaim;
 
 class Machine {
 public:
@@ -244,48 +395,122 @@ public:
     void init(const Platform* p, uint64_t boot_id, uint32_t last_seq = 0);
 
     // Hooks (spec 4.9). Each is one transition under enter()/exit(); no-op if not in the From set.
-    // J1 api, as ONE critical section: validate (no upload reserved, no non-terminal record, no
-    // teardown), claim the next seq, insert the seen ID, install the record. NotIdle: machine_idle
+    // J1 api, as ONE critical section: validate (no non-terminal record, no teardown, the ID not
+    // yet seen), claim the next seq, insert the seen ID (tag Api), install the record. NotIdle: machine_idle
     // is false (checked before the section) or a non-terminal record or teardown exists.
-    // UploadReserved: an upload holds the card. `out` is set only when the record is installed
-    // (Accepted); every refusal leaves it {} (gen 0), consumes no seq and inserts no seen ID.
+    // `out` is set only when the record is installed (Accepted); every refusal leaves it {} (gen 0), consumes no seq and inserts no seen ID.
     // `snapshot`, when given, receives a copy of the installed record taken inside that same
     // section (state Accepted), so the 202 body cannot show a later state; untouched on refusal.
     // Spec 8.3, in the same section: MutationReserved when s.mutation_epoch is not the current
-    // mutationEpoch() or a granted reservation covers s.pin_path; on success the pin is installed
-    // (an SD pin_path only). Every refusal changes nothing.
-    AcceptResult apiAccept(const ApiStart& s, bool machine_idle, Admission& out, Record* snapshot = nullptr);
-    // J1 for the Legacy and Menu launchers (spec 5.1), under the critical section. Origin::Api is
-    // refused with ApiOrigin before anything else (the API start is apiAccept only). Requires the
-    // machine Idle (the caller's machine_idle, checked first) and no non-terminal record; on
-    // success installs an Accepted record, consumes a seq and sets `out`. A refusal changes
-    // nothing, consumes no seq and leaves `out` {} (gen 0). `media_gen` is stored for reference
-    // only: a non-API admission takes no execute-time media or size check (spec 6.2, 8.4).
-    // `pin_path` is the file execute will open in canonical form ("/sd/..."); a granted reservation
-    // covering it refuses with MutationReserved, and success installs the pin, as apiAccept. Null
-    // or not on the SD card (a LocalFS job): no pin. No epoch check (a launcher has no cache proof).
-    AdmitResult admit(Origin o, const char* path, bool machine_idle, Admission& out, uint32_t media_gen = 0,
-                      const char* pin_path = nullptr);
+    // mutationEpoch() or a granted reservation covers the pin (launch.path, an SD launch only);
+    // on success the pin is installed. Every refusal changes nothing.
+    // Spec 2.7: `claim` is the start's held prep claim. NoSlot, after the busy refusals and
+    // before the epoch and pin checks, when it is not the held slot; then IdSeen (ruling 8), when
+    // s.client_job_id is a usable key already in the seen-ID set under any tag; then Changed (see
+    // AdmitResult); on success, in the same section, the fingerprint takes launch's medium
+    // (has_media for an SD launch, its media_gen) and s.size, the launch state becomes
+    // {Ready, out, launch, plotting not begun}, and the slot becomes {Job, out, Prep, not done,
+    // a fresh id}, so the claim goes stale.
+    AcceptResult apiAccept(const SlotClaim& claim, const ApiStart& s, const LaunchSpec& launch, bool machine_idle, Admission& out,
+                           Record* snapshot = nullptr);
+    // J1 for the Legacy and Menu launchers (spec 5.1), under the critical section. Origin::Api and
+    // Origin::Usb are refused with ApiOrigin before anything else (the API start is apiAccept only,
+    // the USB start admitUsb only). Requires the machine Idle (the caller's machine_idle, checked
+    // first) and no non-terminal record; on success installs an Accepted record, consumes a seq
+    // and sets `out`. A refusal changes
+    // nothing, consumes no seq and leaves `out` {} (gen 0). `recordPath` is the record's path
+    // (cut to 96 bytes); `launch` is what step 2 prepared. An SD launch pins launch.path: a granted
+    // reservation covering it refuses with MutationReserved, and success installs the pin, as
+    // apiAccept; a LocalFS launch pins nothing. No mutation-epoch check (a launcher has no cache
+    // proof). `claim`, NoSlot, Changed, the fingerprint's medium (no size check), the launch
+    // state and the conversion: as apiAccept.
+    AdmitResult admit(const SlotClaim& claim, Origin o, const char* recordPath, bool machine_idle, Admission& out,
+                      const LaunchSpec& launch);
+    // Spec 4.1 rows 1b-1g and the start's claim, in ONE critical section (K10), first match wins:
+    //   null field, or an id uuidKey refuses              -> Malformed
+    //   q.boot_id != bootId()                             -> BootChanged
+    //   q.seq > newest issued seq                         -> BaselineAhead
+    //   the id seen with tag Usb and the same digest      -> Replay
+    //   the id seen with tag Api, or another digest       -> IdConflict
+    //   not seen, and forgottenThrough() > q.seq          -> HistoryUnavailable
+    //   !machine_idle, jobActiveLocked(), seq exhausted, or claimSlot's refusal (slot held,
+    //     startupPending, rebootPending)                  -> Busy
+    //   otherwise: the slot is claimed for `who` with label Prep, claimId = its id -> Claimed
+    // claimId is 0 on every answer but Claimed. Nothing else changes on any answer.
+    UsbRow usbStartRows(const UsbStartQuery& q, const SlotWho& who, bool machine_idle, uint32_t& claimId);
+    // The USB install (spec 4.1, 2.7 step 3): admit's refusals and effects, in admit's order and one
+    // section, with origin Usb, u.client_job_id, u.size, has_sha256 0, and the seen-ID insert with tag
+    // Usb, u.digest and the new seq. No row is re-checked (K10), so the contract is the caller's:
+    // u.client_job_id and u.digest must be the id and digest of the query usbStartRows checked and
+    // answered Claimed for, and `claim` the claim it returned. The seen set changes only at an
+    // install, and an install needs the slot that claim holds, so the rows still hold here.
+    AdmitResult admitUsb(const SlotClaim& claim, const UsbStart& u, const char* recordPath, bool machine_idle, Admission& out,
+                         const LaunchSpec& launch);
+    // Bumped by every onReset (spec 2.7 step 1: a claim records it; the install refuses when it
+    // moved). Monotonic for the boot.
+    uint32_t   resetEpoch() const;
+    // A copy of the launch state. Host tests only (about 290 bytes by value); no firmware caller.
+    LaunchView launchView() const;
+
+    // The launch phases (spec 2.7 step 4), each one critical section with no I/O, heap or logging.
+    // Every terminal path of an admitted, unopened job sets the phase to None in the section that
+    // ends it (ruling 13): J3 (onFileOpened), J4/J5 for the current handle, onReset, apiCancel's
+    // J15a, onAlarm's J19a and onHomingFailed's J6/J19. The path, the removed mark and the
+    // generation stay until the job's slot is freed (K4), for the rollback.
+    // takeLaunch: a Ready launch whose handle is current and whose record is Accepted is taken:
+    // `out` is filled; when `idle` is false the record ends open_failed (J4) and the answer is
+    // Abandoned (ruling 18); otherwise Home when wantHome and the launch is on SD (phase
+    // AwaitingHome), else Open (phase None). A Ready launch that is stale or whose record left
+    // Accepted is Dropped (phase None, `out` untouched). Anything else is None, an AwaitingHome
+    // or OpenAfterHome launch included: homing's end publishes the one, takeOpenAfterHome takes the other.
+    LaunchTake takeLaunch(bool wantHome, bool idle, LaunchTicket& out);
+    // Lock-free: true while the phase is Ready or OpenAfterHome (an atomic written with the
+    // phase), so a protocol pass with no launch for it takes no section. A change made
+    // concurrently is seen on the next pass.
+    bool launchReadyHint() const { return _launchReady.load(std::memory_order_relaxed); }
+    // Homing's end (Homing::done, on the protocol task or on wifi_task pumping events): an
+    // AwaitingHome launch whose handle is current and whose record is Homing becomes
+    // OpenAfterHome: true. It opens nothing and ends nothing. False, with no change, otherwise.
+    bool onHomingDone();
+    // The protocol loop's take of an OpenAfterHome launch. Its handle current and its record
+    // Homing: `out` filled, phase None, and Open; or, when `idle` is false (an alarm or a door
+    // since homing ended), the record ends as a failed open after homing (J5) and Abandoned. A
+    // stale one: phase None, Dropped. Any other phase: None, no change.
+    LaunchTake takeOpenAfterHome(bool idle, LaunchTicket& out);
+    // Homing that did not start (K11): an AwaitingHome launch for `a` goes to None: true.
+    bool dropAwaitingHome(const Admission& a);
+    // The unwind guard's clear: the launch for `a`, in any phase, goes to None.
+    void dropLaunch(const Admission& a) noexcept;
+    // Plotting began (spec 9.4): the job's file handed out its first line, or ended (ruling 4).
+    // For the launch's own handle: plottingBegan, and the removed mark is forgotten.
+    void notePlottingBegan(const Admission& a);
+    // The rollback at release (spec 9.4): `c` is the held Job slot's current candidate, and its
+    // launch has a removed mark, plotting never began and the phase is None.
+    bool rollbackPending(const SlotCandidate& c) const;
+    // As rollbackPending; then copies the spec to `out` and forgets the mark (taken once).
+    bool takeRollback(const SlotCandidate& c, LaunchSpec& out);
     // Execute's re-check (spec 5.5, 8.4), one critical section. Stale, with no change, unless `a`
     // is the current admission and its record is Accepted or Homing (Stale wins over Mismatch).
-    // Mismatch, for an API start only (spec 6.2: media_gen guards the upload cache, so other
-    // origins are checked for currency only), when the fingerprint disagrees with `now`:
+    // Mismatch when the fingerprint disagrees with `now` (has_media: every SD start; has_size:
+    // an API start only):
     // has_media and a different media_gen, or has_size and the size unknown or different. A Mismatch ends the record
     // as a failed open: J4 from Accepted (error OpenFailed), J5 from Homing (error
     // OpenFailedAfterHoming). Ok: the launch may open the file; J3 (onFileOpened) makes the
     // transition. `now` is read by the caller before the call: no I/O here.
     ExecResult beginExecute(const Admission& a, const ExecCheck& now);
-    // True iff `a` is current and its fingerprint carries a media or size check (an API start,
-    // spec 6.2, 8.4): only then does execute read an ExecCheck. Otherwise beginExecute is given a
-    // default ExecCheck, which it ignores (no check) or never reaches (Stale).
-    bool needsExecCheck(const Admission& a) const;
     // a.gen != 0 and `a` is the latest admission of this boot, with no reset since. Stays true
     // after the job goes terminal, until the next admission or onReset.
     bool isCurrent(const Admission& a) const;
     // The live record's state when `a` is current, else None. One critical section, no copy.
     State admittedState(const Admission& a) const;
-    bool fingerprint(const Admission& a, Fingerprint& out) const;  // the admitted fingerprint; false unless current
-    void         onHomingStarted();                                   // J2
+    // The admitted fingerprint; false unless current. JobLaunch::execute reads it once: has_media
+    // (every SD start) decides the media lock and the card checks, has_size (an API start) the size.
+    bool fingerprint(const Admission& a, Fingerprint& out) const;
+    // J2 (ruling 14): only for the launch's own handle `a`, current, with the phase AwaitingHome
+    // and the record Accepted. Another job's handle or a bare $H moves nothing. True iff the
+    // record moved to Homing: false when an apiCancel (J15a) or a reset dropped the launch after
+    // takeLaunch, and the caller then starts no homing cycle.
+    bool         onHomingStarted(const Admission& a);
     // J3. True iff the record moved to Running: `a` is current and the
     // record is Accepted or Homing. False (and no change) when a reset or a later admission
     // retired `a`, or the record left Accepted/Homing (reset, API cancel, J19a) after
@@ -299,29 +524,24 @@ public:
     // C1 backstop, for that same record only (never a successor): a closed file leaves no
     // non-terminal record that only a file event could end. After a reset since the open
     // (`a` no longer current): J16-J18, as the stopJob that missed the file. Otherwise Running
-    // ends with the latched file-end outcome, else truncated; Cancelling ends cancelled; Paused
-    // and AwaitingOperator stay held (the machine is in Hold) with truncated latched if no
-    // outcome was, so the resume ends them.
+    // with a latched file-end outcome stays Running (spec 9.5: takeFinish ends it at the drain),
+    // and Running without one ends truncated; Cancelling ends cancelled; Paused and
+    // AwaitingOperator stay held (the machine is in Hold) with truncated latched if no outcome
+    // was, so the resume and then the finish end them.
     void         onFileClosed(const Admission& a);
     // True from a successful onFileOpened(a) until onFileClosed(a): the job's InputFile is open
-    // or being torn down, so an upload may not reserve the card (spec 5.6).
+    // or being torn down.
     bool         teardownPending() const;
-    // Upload reservation (spec 5.6), under the critical section with the non-terminal and teardown
-    // checks. reserveUpload() is false while a record is non-terminal or teardownPending(), or an
-    // upload is already reserved. While reserved, admit and apiAccept answer UploadReserved (no
-    // record, no seq, no seen-ID entry). releaseUpload() is idempotent. RAM only, never persisted.
-    // admit and apiAccept also refuse (JobActive / NotIdle) while teardownPending(), so at most one
+    // admit and apiAccept refuse (JobActive / NotIdle) while teardownPending(), so at most one
     // job file is open at a time and the single teardown slot is sound.
-    bool         reserveUpload();
-    void         releaseUpload();
-    bool         uploadReserved() const;
     // A reset (spec 5.5, PD9): Accepted or Homing -> Cancelled, cancel_origin Machine, alarm =
     // the latched pending_alarm (informational, as J16). Always bumps the admission generation,
     // so every handle taken before the reset is stale, and releases every control slot, so a
     // control queued before the reset does nothing when its event is dequeued. C1: any other
     // non-terminal record with no teardown pending (its file closed, or a Cancelling record that
     // never opened one) ends as J16-J18 classify it. A record whose teardown is pending is left
-    // to its file (stopJob, or onFileClosed after this reset). One critical section, no blocking.
+    // to its file (stopJob, or onFileClosed after this reset). A latched file-end outcome is
+    // cleared (spec 9.5: a reset before the finish leaves no mark). One critical section, no blocking.
     void         onReset();
     // J4 / J5, an execute's own failed open (spec 5.5): act only while `a` is the current
     // admission. False, with no change, when a reset or a later admission retired
@@ -330,20 +550,60 @@ public:
     // outside its From set.
     bool         onImmediateOpenFailed(const Admission& a);
     bool         onOpenAfterHomingFailed(const Admission& a);
-    void         onRunFileError(int32_t fw_error);                    // J4a (api, Accepted)
-    void         onHomingFailed(int32_t alarm);                       // J6, or J19 while Cancelling; no-op for HomingFailReset (the reset path cancels)
+    // J6, or J19 while Cancelling; no-op for HomingFailReset (the reset path cancels). When it ends
+    // the record it also drops that record's launch (ruling 13): true when it dropped one.
+    bool         onHomingFailed(int32_t alarm);
     void         onLineError(int32_t fw_error, int32_t line);         // J7
     void         onReadError(int32_t fw_error);                       // J8
-    // J9-J11 from Running. C1: from Paused / AwaitingOperator the same outcome is latched beside
-    // the record (first one stands; never on the wire) and the record stays held; J14 applies it.
+    // J9-J11, latched (spec 9.5): from Running, Paused or AwaitingOperator the outcome is latched
+    // beside the record (the first one stands; never on the wire) and the record keeps its state.
+    // takeFinish writes it once the motion has drained.
     void         onFileEnd(bool saw_program_end, bool ended_midline);
     void         noteProgress(int32_t permille, int32_t line);        // plan decision 14
-    void         onHoldSettled();                                     // J12
+    void         onHoldSettled();                                     // J12; api_resumable = requested && no operator hold (ruling 12)
     void         onPauseInstruction(const char* text);                // J13
-    // J14: Paused / AwaitingOperator -> Running; C1: with a file-end outcome latched, ends the
-    // record with it instead (its file has ended, so nothing else would).
+    // J14: Paused / AwaitingOperator -> Running, a latched file-end outcome kept (spec 9.5: the
+    // machine runs out the final moves; takeFinish ends the record at the drain). On any live
+    // non-terminal record, whatever its state, the operator-hold latch and api_pause_requested are
+    // cleared first (ruling 12).
     void         onResumed();
-    bool         onAlarm(int32_t alarm, bool input_file_registered);  // J17a (+ J19a); true = caller clears PendingFileRun
+    // An operator joined, or asked for, a hold of the live job: a sync feed hold (the machine
+    // button, the feed-hold pin, '!' from any channel: at protocol_do_feedhold's entry and after its
+    // drain, and where the '!' and the pin post the event), the safety door opening, an M0 before
+    // its hold, and the OLED button's deferral during parking. On a live non-terminal record: latch
+    // the operator hold; if the record is already Paused, api_resumable = 0 (the operator joined the
+    // hold). Otherwise nothing. Any task; never from an ISR.
+    void         onOperatorHoldRequested();
+    // protocol_do_feedhold returned without holding (ConfigAlarm, Alarm, CheckMode, SafetyDoor,
+    // Sleep, Homing, the show_limits return, a jog's cancel). sync: clear the operator-hold latch;
+    // !sync: clear api_pause_requested.
+    void         onFeedholdIgnored(bool sync);
+    // The operator-hold latch, read under the critical section (host tests).
+    bool         operatorHoldLatched() const;
+    // The finish (spec 9.5, 2.3, K6), one critical section, no I/O, heap or logging; `out` is a copy.
+    // Finished: the live record is Running with a latched file-end outcome, its file is closed, no
+    // control effect is in flight, and `q` is drained (planner and event queue empty) in Idle:
+    // the record ends with the latched outcome and the latch is cleared. out.mark: `marking`, the
+    // outcome Succeeded or SucceededNoMarker, and the launch state of the live record's seq on SD
+    // (no such launch state: no mark, out.spec zeroed).
+    // AlarmEnded (K6, ruling 6): drained in Alarm or ConfigAlarm, file closed, no effect in flight,
+    // and either a Running, Paused or AwaitingOperator record with a latch (ended as stopJob
+    // classifies it, J17 or J18) or a Homing record whose launch waits for homing (homing_failed
+    // with the noted alarm; its launch dropped). No mark.
+    // None otherwise, with nothing changed (out untouched).
+    FinishTake   takeFinish(const SlotQuiet& q, bool marking, FinishTicket& out);
+    // Host tests only (finding 6): no firmware path leaves a running record without its own launch
+    // state. h.gen 0: the launch state is zeroed; otherwise its handle becomes `h`.
+    void         setLaunchHandleForTest(const Admission& h);
+    // J17a (+ J19a, which drops the launch); true when J19a ended the record, any origin.
+    // With no live non-terminal record: when no control effect is in flight, the unlock arming
+    // is cleared (a later alarm is not the cancel's); while one is, an API-cancelled record that
+    // ended with no alarm takes this one (its own reset's, raised in the final moves).
+    bool         onAlarm(int32_t alarm, bool input_file_registered);
+    // The machine entered Alarm without an alarm being raised (Homing::run_cycles when the
+    // kinematics cannot home): disarms the start's unlock, as onAlarm does with nothing live. Any
+    // task; one critical section.
+    void         onAlarmEnteredDirectly();
     void         onStopJob();                                         // J16-J18
     // The API controls' record side (PR 4 gate, R4). `token` is the identity the control was
     // decided for; it is checked under the same critical section that changes the record, so a
@@ -356,7 +616,9 @@ public:
     // below, in the same section, and writes its id to `gate` (0 when no gate was set). `gate` is
     // required, so no caller can set a gate nobody owns (third review, F3). While a gate is set
     // (another control's effect is pending) a cancel that would move the record is NotCurrent
-    // and a pause is false, with no change: a gate is never replaced (third review, F1).
+    // and a pause is false, with no change: a gate is never replaced (third review, F1). A cancel
+    // that moves the record clears a latched file-end outcome (spec 9.5), and arms the unlock
+    // (see current(Record&, bool&)).
     CancelAction apiCancel(const char* token, uint32_t& gate);
     // Sets api_pause_requested iff `token` names the live record and it is Running: true, and the
     // control-effect gate is set as for a cancel. False, with no change, otherwise; the caller
@@ -376,6 +638,9 @@ public:
     bool controlEffectInFlight() const;
     bool confirmControlEffect(uint32_t gate, const char* token, State expected) const;
     void endControlEffect(uint32_t gate);
+    // The check immediately before an API resume's cycle start, under the guard: `token` names
+    // the live record, it is Paused and api_resumable, and no operator hold is latched.
+    bool confirmResume(const char* token) const;
 
     // Control slots (spec 5.3), each one critical section; none blocks, so the reset path may
     // call them. claimControl copies `c` into a free slot and stamps it with a new generation:
@@ -439,29 +704,96 @@ public:
     uint32_t mutationEpoch() const { return _mutationEpoch.load(); }
     void     noteCacheInvalidated() { _mutationEpoch.fetch_add(1); }
 
+    // The operation slot (spec 2.1-2.3), each call one critical section. Every successful claim
+    // and every conversion takes a fresh nonzero id from a counter that never resets, so a stale
+    // id (a SlotClaim that outlived its claim) never touches a newer claim.
+    // claimSlot: from Free only, and never while startupPending: the new id; 0 = refused.
+    uint32_t    claimSlot(const SlotWho& who, SlotLabel label);
+    // claimSlot, or rule 4's renewal: when `who` is the Channel owner of the held slot (channel
+    // and gen equal), the held label is Gcode and `label` is Gcode, the held id is returned with
+    // done cleared (a G-code line after its own G-code lines). Every other case is claimSlot.
+    uint32_t    claimForLine(const SlotWho& who, SlotLabel label);
+    bool        slotHeldBy(uint32_t id) const;  // id != 0 and the slot's current id
+    void        slotDone(uint32_t id);          // sets done; no-op for a stale id or a Job owner
+    bool        relabelSlot(uint32_t id, SlotLabel label);  // K1: macro -> prep; false for a stale id
+    bool        slotOwnedBy(const SlotWho& who) const;      // held, and owner, channel and gen all equal
+    bool        slotOwnedByJob(const Admission& a) const;   // Job owner with this gen and seq (gen != 0)
+    void        slotChannelRetired(const void* ch, uint32_t gen);  // sets done if that channel owns the slot
+    bool        slotHeld() const;  // "is anything running?": the slot is not Free
+    SlotInfo    slotInfo() const;
+    // K5: clears a stale startupPending; then installs a Startup claim from Free (its id) or, with
+    // the slot held, sets startupPending and returns 0 (the lines wait for releaseSlotIfQuiet).
+    uint32_t    beginStartupLines();
+    // The protocol loop's release. NotHeld when Free. Done is the stored flag, except for a Job
+    // owner, where it is computed: the live record terminal, no teardown pending, no control
+    // effect in flight and no launch of the job waiting (phase None). Held while a rollback is
+    // pending (rollbackPending): the loop takes it first, so no caller can free a slot whose mark
+    // is still to be put back. Freeing a Job slot zeroes the launch state (spec 2.7). Freed when done, the planner and the event queue
+    // are empty and slotStateQuiet(q.state). On a free with startupPending the flag is cleared in
+    // the same section and, when q.state is Idle, a Startup claim is installed: its id goes to
+    // `startupId` and the result is FreedForStartup (in Alarm the startup lines are skipped).
+    // `startupId` is 0 on every other result. onReset does not touch the slot.
+    // The two phases the protocol loop uses (F3), so a done set or a renewal between its quiet
+    // sample and the free can never free the slot on a stale sample: slotReleaseCandidate,
+    // under the lock, names the held claim only when its owner is already done (a Job owner's
+    // done as above); the loop then samples the planner, the event queue
+    // and the state outside the lock; releaseSlotCandidate revalidates, under the lock, that the
+    // slot is still that candidate (same id, same arm, still done) and frees it as below.
+    // releaseSlotCandidate is NotHeld when Free, Held when the candidate is none or stale.
+    SlotCandidate slotReleaseCandidate() const;
+    SlotRelease   releaseSlotCandidate(const SlotCandidate& c, const SlotQuiet& q, uint32_t& startupId);
+    // Both phases at once, for a caller whose sample cannot race an owner (host tests).
+    SlotRelease releaseSlotIfQuiet(const SlotQuiet& q, uint32_t& startupId);
+    // F4: a reboot is scheduled. From then on no claim succeeds (claimSlot, claimForLine and its
+    // renewal, beginStartupLines, the deferred startup claim); claims already held are untouched.
+    // Never cleared: the restart ends it. RAM only.
+    void        latchRebootPending();
+    bool        rebootPending() const;
+    // K5 at loop entry, before the first releaseSlotIfQuiet after a reset: a deferral from before
+    // the reset is stale, so drop it (the slot itself is untouched). The slot then frees plainly
+    // and the next beginStartupLines installs the Startup claim itself.
+    void        discardStartupPending();
+
     // Reads (copy out under the critical section; spec 4.9).
     bool     current(Record& out) const;  // the live record (the latest job of this boot), if any
+    // The same, and in the same critical section whether the unlock is armed: an API
+    // cancel that moved the record armed it, and nothing has cleared it since (a new admission,
+    // an alarm with nothing live and no control in flight, init). The start's unlock rule
+    // requires it as well as the record's own fields.
+    bool     current(Record& out, bool& unlockArmed) const;
     bool     findByClientJobId(const char* id, Record& out) const;
-    bool     findByToken(const char* token, Record& out) const;  // live, or a ring entry of this boot
+    // The by-UUID read's facts (spec 4.4) in ONE critical section, so an install of `id` on another
+    // task never lands between them: `found` and `out` as findByClientJobId, `seen` as
+    // seen(id, a zero digest) (any entry for the id is not Unknown), `saturated` as idsSaturated().
+    // The key is parsed before the section; the section only compares bytes and copies.
+    IdLookup lookupClientJobId(const char* id, Record& out) const;
+    // Spec 5.1 rows 3-6, read under ONE critical section (ruling 4), in this order:
+    //   boot_id != bootId()                    -> OtherBoot
+    //   seq == 0 or seq > the newest issued seq -> NotIssued
+    //   the live record or a ring entry has seq -> Found (copied into out)
+    //   otherwise                               -> Evicted
+    // `out` is written only on Found. No allocation, no logging.
+    SeqFind findBySeq(uint64_t boot_id, uint32_t seq, Record& out) const;
     bool     hasNonTerminal() const;
-    // C1: the file-end outcome latched for the live non-terminal record (onFileEnd or
-    // onFileClosed during a hold), else None. Never on the wire.
+    // The file-end outcome latched for the live non-terminal record (onFileEnd, or onFileClosed
+    // during a hold), else None. Never on the wire.
     State    latchedFileEnd() const;
-    // The seen-ID set only (the ring is findByClientJobId). Under the critical section.
+    // The seen-ID set only (the ring is findByClientJobId). Under the critical section. Looks up
+    // with tag Api and the first 8 bytes of `sha256`: an ID a USB job used is OtherOrigin.
     Seen seen(const char* client_job_id, const uint8_t sha256[32]) const;
     // Latched, under the same critical section, when a seen-ID entry is overwritten (the 65th
     // admitted ID). Monotonic until boot.
     bool idsSaturated() const;
-    // D12 addendum (upload age), under the critical section. apiAdmissions(): the API starts
-    // admitted this boot (each seen-ID insert counts one; monotonic until boot). forgottenThrough():
-    // the apiAdmissions() value at which the most recently overwritten seen-ID entry was itself
-    // admitted, i.e. the newest forgotten ID; 0 before saturation. An upload inserted at a count
-    // >= forgottenThrough() arrived after every forgotten ID was admitted.
-    uint32_t apiAdmissions() const;
+    // D12 addendum (upload age), in seq units: seq is the only clock (spec 4.1, PR 7 ruling 9).
+    // newestSeq(): the newest seq issued this boot, by any origin (0 before the first admission;
+    // init's last_seq on a host test). Under the critical section. The upload cache stamps each
+    // entry with it.
+    uint32_t newestSeq() const;
+    // forgottenThrough(): the seq of the admission whose seen-ID entry was most recently
+    // overwritten, i.e. the newest forgotten ID; 0 before saturation. Under the critical section.
+    // An upload stamped with a newestSeq() >= forgottenThrough() arrived after every forgotten ID
+    // was admitted.
     uint32_t forgottenThrough() const;
-    // Latched when ringInsert drops a record. Used only for unknown-token control replies
-    // (Task 17); it does not make history indeterminate.
-    bool ringEvicted() const;
     // Spec 9.2 rev 3.2: ring eviction does NOT change it; the seen-ID set still answers those IDs.
     bool historyIndeterminate() const { return idsSaturated(); }
     uint64_t bootId() const;
@@ -473,21 +805,37 @@ private:
     void          beginRecord(Record& r, Origin o, uint32_t seq) const;  // J1 common effects into a zeroed record
     uint32_t      now() const;
     const Record& ringAt(size_t i) const;         // ring slot i, with the live record standing in for its own slot
-    void          retireLive();                   // copy a live API record into its ring slot before replacing it
-    void          seenInsertLocked(const char* client_job_id, const uint8_t sha256[32]);  // admission install only
+    void          retireLive();                   // copy the live record into its ring slot before replacing it
+    // The admission installs only (apiAccept, admitUsb): an entry for client_job_id with `tag`, the
+    // 8-byte `digest` and the admitted record's `seq`. An unusable key inserts nothing.
+    void          seenInsertLocked(const char* client_job_id, SeenTag tag, const uint8_t digest[8], uint32_t seq);
+    // The entry for `id`: Unknown, OtherOrigin (another tag), else SameDigest or OtherDigest.
+    Seen          seenLookupLocked(const uint8_t id[16], SeenTag tag, const uint8_t digest[8]) const;
+    bool          findByClientJobIdLocked(const char* id, Record& out) const;  // the live record, then the ring, newest first
+    bool          seenAnyTagLocked(const uint8_t id[16]) const;  // `id` is in the set, whatever its tag
+    // admit's and admitUsb's one body: `usb` null for Legacy and Menu, else the USB start's fields.
+    AdmitResult   admitBody(const SlotClaim& claim, Origin o, const UsbStart* usb, const char* recordPath, bool machine_idle,
+                            Admission& out, const LaunchSpec& launch);
     void          ringInsert(const Record& r);    // newest last; evicts the oldest when full
     bool          currentLocked(const Admission& a) const;  // isCurrent, the caller holding the section
     bool          liveTokenLocked(const char* token) const;  // `token` names the live record
     Admission     admitLocked(const Fingerprint& fp);       // the new record is _live: take the next gen
     void          bumpAdmitGenLocked();                     // the next generation, skipping 0
     void          immediateOpenFailedLocked();              // J4 effects
-    void          stopJobLocked();                          // J16-J18 effects (onStopJob)
+    void          stopJobLocked();                          // J16-J18 effects (onStopJob); clears the latch
     void          openAfterHomingFailedLocked();            // J5 / J19 effects
     void          releaseAllControlsLocked();               // every control slot free
     bool          pinActiveLocked() const;                  // the pin names a still-admitted, unopened job
     bool          pinConflictLocked(const MutationPaths& p) const;  // p covers the active pin
     bool          reservedCoversLocked(const char* pin, bool pinAll) const;  // a granted slot covers pin (stored form); pinAll: any slot
     bool          writerConflictLocked(const MutationPaths& p) const;  // p conflicts with a held reservation (R1)
+    // Spec 2.7 step 3: the claim's reset epoch moved, a reboot is pending, or (an SD launch) the
+    // card generation moved or a blind period is open. Reads MediaGen's atomics only.
+    bool          launchChangedLocked(const LaunchSpec& launch) const;
+    // The launch state of admission `a` (after admitLocked): {Ready, a, launch, false}, by memcpy.
+    void          installLaunchLocked(const Admission& a, const LaunchSpec& launch);
+    // No launch: every field zeroed in place (memset), never a ~290-byte temporary (final review F6).
+    void          clearLaunchLocked();
     // Install the pin for admission `a` (after admitLocked). A path not on the SD card: none.
     // pinAll: the complete pin path has a '~' component (scanned before the section, B1).
     void          installPinLocked(const char* pin_path, const Admission& a, bool pinAll);
@@ -505,23 +853,28 @@ private:
     uint32_t        _seq      = 0;  // last seq issued this boot
     bool            _hasLive  = false;
     Record          _live {};              // the live record, or the most recent terminal one
-    Record          _ring[kRingSize] {};   // API records, oldest first; the live API record's slot may be stale
+    Record          _ring[kRingSize] {};   // every job of this boot, oldest first; the live record's slot may be stale
     size_t          _ringCount = 0;
     uint32_t        _admitGen  = 0;  // bumped at every admission and reset (0 == none yet); never hands out 0
     Fingerprint     _admitFp {};     // the fingerprint of admission _admitGen
-    bool            _uploadReserved = false;  // an upload holds the card (spec 5.6)
     bool            _teardown = false;  // a job's InputFile is open (J3 until ~InputFile)
     Admission       _teardownAdm {};     // the admission whose open began the teardown
-    State           _fileEnd = State::None;  // C1: the live record's file-end outcome latched during a hold
+    State           _fileEnd = State::None;  // spec 9.5: the live record's latched file-end outcome, until the finish
+    // Ruling 12: an operator joined or asked for a hold of the live record (onOperatorHoldRequested).
+    // Never on the wire and never in Record. Cleared by J14, a swallowed sync request, a new live
+    // record, onReset and init. J12 makes no hold the operator joined API-resumable.
+    bool            _operatorHold = false;
+    // The unlock arming: an API cancel moved the record and no later alarm has been raised with nothing
+    // live and no control in flight, nor a new record admitted. RAM only, never on the wire.
+    bool            _unlockArmed = false;
     SeenEntry       _seen[kSeenIds] {};  // circular; _seenNext is the write index
+    uint8_t         _seenTag[kSeenIds] {};  // each entry's SeenTag (ruling 7), parallel so SeenEntry stays 24 bytes
     size_t          _seenNext      = 0;
     size_t          _seenCount     = 0;
     bool            _idsSaturated  = false;
     // D12 addendum: a parallel array, so SeenEntry keeps its 24-byte layout (spec 4.2). 256 bytes.
-    uint32_t        _seenAdmittedAt[kSeenIds] {};  // the apiAdmissions() count each entry was admitted at
-    uint32_t        _apiAdmissions    = 0;
-    uint32_t        _forgottenThrough = 0;
-    bool            _ringEvicted   = false;
+    uint32_t        _seenAdmittedAt[kSeenIds] {};  // the seq of the admission that inserted each entry
+    uint32_t        _forgottenThrough = 0;         // the seq of the most recently overwritten entry; 0 before saturation
     ControlCmd      _ctl[kControlSlots] {};
     bool            _ctlHeld[kControlSlots] {};
     uint32_t        _ctlGenOf[kControlSlots] {};  // the generation of each slot's current claim
@@ -544,29 +897,77 @@ private:
     uint32_t        _effectGate    = 0;  // the control effect in flight (B2); 0: none
     uint32_t        _effectGateGen = 0;  // the last gate id issued; never 0 issued
     uint32_t        setEffectGateLocked();  // a fresh nonzero id, now the gate
+
+    // The operation slot record {owner, channel, gen, label, done, id, jobAdm}.
+    struct Slot {
+        SlotOwner   owner   = SlotOwner::Free;
+        const void* channel = nullptr;
+        uint32_t    gen     = 0;
+        SlotLabel   label   = SlotLabel::None;
+        bool        done    = false;
+        uint32_t    id      = 0;
+        uint32_t    arm     = 0;  // F3: bumped by every renewal (the release candidate's check)
+        uint32_t    epoch   = 0;  // spec 2.7 step 1: the reset epoch when the claim was installed
+        Admission   jobAdm {};  // SlotOwner::Job only
+    };
+    Slot     _slot {};
+    bool     _startupPending = false;  // K5: the startup lines wait for the slot
+    bool     _rebootPending  = false;  // F4: a reboot is scheduled; no claim succeeds
+    uint32_t _resetEpoch     = 0;      // bumped by every onReset; never reset (spec 2.7)
+    LaunchView _launch {};             // the launch state (spec 2.7 step 3, 3.1); RAM only
+    std::atomic<bool> _launchReady { false };  // phase Ready or OpenAfterHome; written only by setLaunchPhaseLocked
+    void     setLaunchPhaseLocked(LaunchPhase p);  // the phase and its lock-free hint together
+    // Ruling 13: the live record's launch (same seq), in any phase, goes to None. True if it was not None.
+    bool     clearLiveLaunchLocked();
+    bool     launchIsLocked(const Admission& a) const;  // the launch's handle is `a` (gen != 0)
+    bool     rollbackPendingLocked(const SlotCandidate& c) const;
+    bool     slotDoneLocked() const;  // the release's done (Job computed)
+    uint32_t _slotIdGen      = 0;      // the last slot id issued; never reset, never 0 issued
+    uint32_t nextSlotIdLocked();                                   // a fresh nonzero id
+    uint32_t installSlotLocked(const SlotWho& who, SlotLabel label);  // the slot was Free: claim it
+    // A fresh claim by `who` may be installed: who.owner is neither Free nor Job, the slot is Free,
+    // and neither startupPending nor rebootPending is set (claimSlot, claimForLine, usbStartRows).
+    bool     claimableLocked(const SlotWho& who) const;
+    bool     slotHeldByLocked(uint32_t id) const;
+    // Admission's conversion (spec 2.7 step 3): the held claim becomes {Job, a, Prep, not done, a fresh id}.
+    void     convertSlotToJobLocked(const Admission& a);
+    // A job still occupies the machine: a non-terminal live record, a file's teardown, or a
+    // control effect in flight (B2). admit's and apiAccept's busy refusal.
+    bool     jobActiveLocked() const;
 };
 
-// RAII holder for the upload reservation (preflight F23): reserves in the constructor, releases in
-// the destructor if still held. Non-copyable; movable so a path can hand it on.
-class UploadReservation {
+// RAII holder of one slot claim: done() (once) in the destructor. Non-copyable; movable so a path
+// can hand it on. A claim's id names it for life: once the slot was freed or converted, every call
+// through a stale holder is a no-op.
+class SlotClaim {
 public:
-    explicit UploadReservation(Machine& m) : _m(&m), _held(m.reserveUpload()) {}
-    UploadReservation(UploadReservation&& o) noexcept : _m(o._m), _held(o._held) { o._held = false; }
-    UploadReservation(const UploadReservation&)            = delete;
-    UploadReservation& operator=(const UploadReservation&) = delete;
-    UploadReservation& operator=(UploadReservation&&)      = delete;
-    bool               held() const { return _held; }
-    void               release() {
-        if (_held) {
-            _held = false;
-            _m->releaseUpload();
+    SlotClaim(Machine& m, const SlotWho& who, SlotLabel label) : _m(&m), _id(m.claimSlot(who, label)) {}
+    static SlotClaim forLine(Machine& m, const SlotWho& who, SlotLabel label) { return SlotClaim(m, m.claimForLine(who, label)); }
+    static SlotClaim adopt(Machine& m, uint32_t id) { return SlotClaim(m, id); }  // a claim the machine installed (startup)
+    static SlotClaim none(Machine& m) { return SlotClaim(m, 0); }                 // id 0: never held
+    SlotClaim(SlotClaim&& o) noexcept : _m(o._m), _id(o._id), _done(o._done) { o._done = true; }
+    SlotClaim(const SlotClaim&)            = delete;
+    SlotClaim& operator=(const SlotClaim&) = delete;
+    SlotClaim& operator=(SlotClaim&&)      = delete;
+    ~SlotClaim() { done(); }
+
+    bool     held() const { return _m->slotHeldBy(_id); }
+    uint32_t id() const { return _id; }
+    Machine& machine() const { return *_m; }
+    void     done() {
+        if (!_done) {
+            _done = true;
+            if (_id != 0) {
+                _m->slotDone(_id);
+            }
         }
     }
-    ~UploadReservation() { release(); }
 
 private:
+    SlotClaim(Machine& m, uint32_t id) : _m(&m), _id(id) {}
     Machine* _m;
-    bool     _held;
+    uint32_t _id;
+    bool     _done = false;
 };
 
 Machine& instance();  // the global, statically initialised, null platform until boot()

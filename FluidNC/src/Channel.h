@@ -21,6 +21,7 @@
 #include "Types.h"  // State
 #include "ChannelInputQueue.h"  // ChannelInputQueue (_queue)
 #include "OutputQueueRules.h"   // OutputQueue::ReplyHold (_replyHold)
+#include "LineIngress.h"        // LineIngress (_ingress)
 #include <Stream.h>
 #include <freertos/FreeRTOS.h>  // TickType_T
 #include <queue>  // no longer used here; kept for files that get std::queue transitively
@@ -29,6 +30,17 @@
 
 template <class T>
 class KillList;  // KillList.h
+
+namespace JobRec {
+    struct Admission;  // JobRecord.h
+}
+
+// A fresh slot generation for each channel (spec 2.1): a channel retired and replaced at the
+// same address is another slot owner. Header-only, so pausesim needs no new .cpp.
+inline uint32_t nextChannelSlotGen() {
+    static std::atomic<uint32_t> g { 0 };
+    return ++g;
+}
 
 class Channel : public Stream {
 public:
@@ -39,12 +51,28 @@ protected:
     char        _line[maxLine];
     size_t      _linelen;
     bool        _addCR     = false;
-    char        _lastWasCR = false;
+
+    // The line just completed is refused with error:11 (too long, a refused
+    // WebSocket frame, or a queue loss).  Set by pollLine on the polling task
+    // just before it returns that line; taken there when the line is published
+    // (Protocol.cpp polling_loop), so it travels with the line.  flushRx()
+    // clears it.
+    std::atomic<bool> _lineOverflow { false };
+    bool              _lineOverflowing = false;  // base lineComplete: current line is over maxLine
+    char              _lastWasCR       = false;
+
+    // Per-byte ingress classifier (realtime only at line start, resync after queue loss).
+    LineIngress _ingress;
+    // True for channels whose _queue is filled by another task or by macros with
+    // unclassified bytes (WSChannel, inputBuffer); pollLine classifies those on pop.
+    bool _queueFromOutside = false;
 
     // Input bytes saved for later (pollLine with no line buffer, WS/macro pushes).
     // Allocated on first push, so the many channels that never queue (FileStream,
     // InputFile, ...) carry no ~560 B deque map+node. See ChannelInputQueue.h.
     ChannelInputQueue _queue;
+
+    const uint32_t _slotGen;
 
     uint32_t _reportInterval = 0;
     int32_t  _nextReportTime = 0;
@@ -122,8 +150,18 @@ public:
     // OutputQueue::ReplyHold::Scope hold(out.replyHold(), reply_hold_owner());
     OutputQueue::ReplyHold& replyHold() { return _replyHold; }
 
-    Channel(const char* name, bool addCR = false) : _name(name), _linelen(0), _addCR(addCR) {}
+    Channel(const char* name, bool addCR = false) : _name(name), _linelen(0), _addCR(addCR), _slotGen(nextChannelSlotGen()) {}
     virtual ~Channel() = default;
+
+    // The operation slot (spec 2.2). slotGen(): this channel's owner generation, set once here.
+    // jobAdmission(): the admission whose file this channel reads (InputFile), else nullptr.
+    // isMacroInput(): the channel a macro's lines arrive on (WebUI::inputBuffer).
+    // inputIdle(): nothing queued and no partial line. Race-free for inputBuffer only on the
+    // protocol task while that channel's line is active (the poller then reads realtime only).
+    uint32_t                         slotGen() const { return _slotGen; }
+    virtual const JobRec::Admission* jobAdmission() const { return nullptr; }
+    virtual bool                     isMacroInput() const { return false; }
+    bool                             inputIdle() const { return _queue.empty() && _linelen == 0; }
 
     virtual void     handle() {};
     virtual Channel* pollLine(char* line);
@@ -167,12 +205,23 @@ public:
     // end is seen.
     virtual bool lineComplete(char* line, char c);
 
-    // lineEmpty() returns true when no line is currently being accumulated on this
-    // channel -- i.e., we are at a command boundary.  Used by pollLine() to decide
-    // whether an incoming realtime byte should be dispatched or buffered into the
-    // line in progress.  Subclasses that accumulate lines somewhere other than
-    // _line (e.g. in a Lineedit buffer) should override.
-    virtual bool lineEmpty() const { return _linelen == 0; }
+    // Returns true once if the last completed line overflowed, and clears the flag.
+    // The polling task takes it when it publishes the line, and the protocol loop
+    // refuses such a line with Error::Overflow.
+    bool takeLineOverflow() { return _lineOverflow.exchange(false); }
+
+    // Puts the ingress classifier back at line start, as after a flush, without
+    // discarding anything.  Called while polling is paused, at the end of an
+    // XModem transfer, whose bytes were never classified.
+    void resetIngress() { _ingress.reset(); }
+
+    // discardPartialLine() drops the line being accumulated, after the input queue
+    // lost bytes.  Subclasses with a line editor also restart it.
+    virtual void discardPartialLine() {
+        _linelen         = 0;
+        _lastWasCR       = false;
+        _lineOverflowing = false;
+    }
 
     virtual size_t timedReadBytes(char* buffer, size_t length, TickType_t timeout) {
         setTimeout(timeout);

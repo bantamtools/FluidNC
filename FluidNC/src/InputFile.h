@@ -47,6 +47,11 @@ private:
     // registration threw), so ~InputFile does only what cannot throw.
     bool _abandoned = false;
 
+    // Plotting began (spec 9.4, ruling 4) was noted: once, on the first line pollLine hands out or
+    // at the end of the file, whichever comes first. From then on the rollback at release puts no
+    // completion mark back.
+    bool _beganNoted = false;
+
     // The read-error ending (J8): the only read-failure path.
     void failRead(Error err);
 
@@ -72,6 +77,11 @@ public:
     // J3 accepted it. A file discarded unstarted closes with no side effects.
     InputFile(const char* fsname, const char* path, WebUI::AuthenticationLevel auth_level, Channel& channel,
               const JobRec::Admission& job);
+
+    // A job file (opened for an admission), not a display-only view.
+    bool isJobFile() const { return _job.gen != 0; }
+    // The operation slot (spec 2.2): a job file's lines run under its Job claim.
+    const JobRec::Admission* jobAdmission() const override { return isJobFile() ? &_job : nullptr; }
 
     // The open side effects of a job (OLED job latch, "Run file opened", parser
     // and comment clears). Idempotent; the display-only constructor calls it.

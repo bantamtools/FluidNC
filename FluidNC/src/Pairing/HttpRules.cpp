@@ -128,6 +128,10 @@ namespace HttpRules {
         return contentLength > 0 && lastName == "plain" && lastLen == static_cast<size_t>(contentLength);
     }
 
+    bool plainBodyCut(BodyKind kind, const std::string& lastName, size_t lastLen, long contentLength) {
+        return kind == BodyKind::Plain && !isPlainBody(lastName, lastLen, contentLength);
+    }
+
     PlainFrom plainSource(bool enforcing, bool hasView, bool hasNamed) {
         if (enforcing && hasView) {
             return PlainFrom::View;
@@ -169,6 +173,13 @@ namespace HttpRules {
         return true;
     }
 
+    bool queryKeyIs(const char* key, size_t key_len, const char* name) {
+        if (key == nullptr || name == nullptr) {
+            return false;
+        }
+        return key_len == strlen(name) && memcmp(key, name, key_len) == 0;
+    }
+
     std::string sha256Hex(const std::string& data) { return sha256Hex(reinterpret_cast<const uint8_t*>(data.data()), data.size()); }
 
     std::string sha256Hex(const uint8_t* data, size_t len) {
@@ -205,13 +216,14 @@ namespace HttpRules {
     std::string badRequestJson() { return "{\"code\":\"bad_request\"}"; }
 
     std::string minimalInfoJson(const std::string& fw, const std::string& kid, const std::string& bootId, bool enforcing,
-                                bool pairOpen, bool codeFlow) {
+                                bool pairOpen, bool codeFlow, bool apiEnabled) {
         std::string o = "{\"fw\":";
         putJsonString(o, fw);
         o += ",\"proto\":[1,2],\"kid\":";
         putJsonString(o, kid);
         o += ",\"boot_id\":";
         putJsonString(o, bootId);
+        o += apiEnabled ? ",\"api_enabled\":1" : ",\"api_enabled\":0";
         o += ",\"auth\":\"bts1\",\"pair_open\":";
         o += pairOpen ? "true" : "false";
         o += ",\"mode\":";

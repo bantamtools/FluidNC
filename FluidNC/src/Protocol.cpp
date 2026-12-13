@@ -10,10 +10,10 @@
 #include "Protocol.h"
 #include "OutputQueueRules.h"  // the enqueue wait/drop policy (host-tested)
 #include "HoldController.h"  // the feed-hold / park / resume state machine (moved out of this file)
-#include <new>  // std::bad_alloc: a launch's pin path (PR 4 gate, R5)
+#include <new>  // std::bad_alloc (PR 4 gate, R5)
 #include "Serial.h"  // ( Stage 1) allChannels.drainTxRings(), g_net_tx_dirty/g_net_tx_dropped
-#include "PendingFileRun.h"
 #include "JobRecord.h"  // d3 hooks J1-J20
+#include "MacroSlot.h"  // a macro's claim: lineReturned, abandon (spec 2.4.1)
 #include "ApiV2Rules.h"  // runQueuedControl: the dequeue half of an API control (spec 5.3)
 #include "HomeBeforeRun.h"   // pure home-before-run decision (unit-tested)
 #include "GCode.h"           //  emit_pause_instruction_clear / reemit_pause_instruction
@@ -31,6 +31,7 @@
 #include <atomic>           // ( SF-3) activeChannel cross-core UAF guard
 #include "Machine/MachineConfig.h"
 #include "Machine/Homing.h"
+#include "Machine/Macros.h"  // run_deferred_macros (F5)
 #include "Report.h"         // report_feedback_message
 #include "Limits.h"         // limits_get_state, soft_limit
 #include "Planner.h"        // plan_get_current_block
@@ -40,6 +41,9 @@
 #include "Machine/LimitPin.h"
 #include "MediaGen.h"              // the XModem blind-period handoff (spec 6.2); execute's media check (spec 8.4)
 #include "FluidPath.h"             // execute's size stat (spec 8.4)
+#include "MediaLock.h"             // the open under the media lock (spec 2.7 step 4, 9.6)
+#include "StartFw.h"               // the rollback's put-back at release (spec 9.4)
+#include "StartPrep.h"             // StartPrep::putBack
 #include "Driver/fluidnc_gpio.h"  // poll_gpios
 #include "System.h"
 #include "WebUI/RSSReader.h"
@@ -63,6 +67,7 @@
 #include <functional>
 #include <string>
 #include <cstring>  // strcmp
+#include <optional> // menu_claim
 #include <mutex>    // std::unique_lock — arena lock across activate -> path copy-out
 
 // External function for config recovery
@@ -113,6 +118,13 @@ void clearRcServoCalibration() {
 extern std::atomic<Channel*> activeChannel;
 extern char                  activeLine[];
 
+// The overflow result of the line in activeLine, taken from its channel when the
+// polling task publishes the line, so a later flushRx() of that channel cannot
+// erase it before the protocol task dispatches the line. Stored before
+// activeChannel is published; read by the protocol task after it loads
+// activeChannel.
+static std::atomic<bool> activeLineOverflow { false };
+
 void protocol_reset() {
     probeState             = ProbeState::Off;
     soft_limit             = false;
@@ -130,7 +142,7 @@ void protocol_reset() {
     // be deleted; clearing here prevents a downstream dereference.
     activeChannel.store(nullptr);
     activeLine[0] = '\0';
-    protocol_clear_pending_file();  //  a reset cancels any queued post-homing file-run
+    activeLineOverflow.store(false);
     // Reset before open (spec 5.5, PD9), on every reset, job or not: the cause
     // is latched first (an alarm raised by the reset path itself, such as
     // HomingFailReset, after protocol_do_alarm last ran), then the reset
@@ -140,18 +152,16 @@ void protocol_reset() {
     // but onHomingFailed ignores that cause, so this onAlarm is J19a. onAlarm is
     // a no-op on a record that is already terminal. onAlarm then onReset, both
     // RAM only: neither makes a store call, so nothing waits on the suspended poller.
+    // onReset also clears the launch phase (K4), so a launch queued before the reset (Ready or
+    // AwaitingHome) never homes or opens; its removed mark stays for the rollback at release.
     if (rtAlarm != ExecAlarm::None) {
-        JobRec::instance().onAlarm((int32_t)rtAlarm, false);  // PendingFileRun is already cleared above
+        JobRec::instance().onAlarm((int32_t)rtAlarm, false);
     }
     JobRec::instance().onReset();
 
     // Do not clear rtAlarm because it might have been set during configuration
     // rtAlarm = ExecAlarm::None;
 }
-
-//  ---- deterministic post-homing file open ---------------------------
-void protocol_set_pending_file(const std::string& path, const JobRec::Admission& a) { PendingFileRun::set(path, a); }
-void protocol_clear_pending_file() { PendingFileRun::clear(); }
 
 // Final review, I1: a popup on a launch path is best effort. popup_msg allocates (its
 // std::string argument is built here, inside the try), and out of memory there must
@@ -164,108 +174,124 @@ static void popup_best_effort(const char* msg, int dly) noexcept {
     } catch (...) {}
 }
 
-bool protocol_home_before_run_if_needed(const char* sdPath, const JobRec::Admission& a) {
-    const bool homed         = config->_axes->_homed;
-    const bool canHome       = config->_kinematics->canHome(0);
-    const bool hasRealCycles = config->_axes->hasRealHomingCycles();
-    const bool eggbot        = config->getMachineType() == Machine::MachineType::EggBot;
-    if (!protocol_should_home_before_run(homed, canHome, hasRealCycles, eggbot)) {
-        return false;  // caller opens the file immediately
-    }
-    log_info("Unhomed - homing before file run: " << sdPath);
-    protocol_set_pending_file(sdPath, a);
-    popup_best_effort("Homing before file run...", 0);
-    JobRec::instance().onHomingStarted();  // d3 J2
-    Machine::Homing::run_cycles(Machine::Homing::AllCycles);
-    // run_cycles can return without starting a cycle and without calling
-    // Homing::done or Homing::fail (no cycle defined for the homing axes, for
-    // one). Nothing would then run the stashed file or end its record, and a
-    // record left in Homing refuses every later start and upload on an Idle
-    // machine. If the machine is not homing and the stash is still this job's,
-    // the run ends here as a failed open. (A homing that already finished
-    // inside run_cycles has taken the stash, so this leaves it alone.)
-    if (sys.state != State::Homing && PendingFileRun::holds(a)) {
-        PendingFileRun::clearIf(a);
-        JobRec::instance().onOpenAfterHomingFailed(a);
-        log_warn("Homing did not start; file run abandoned: " << sdPath);
-        popup_best_effort("Cannot home.\nFile not run.", 3000);
-    }
-    return true;
+// The unwind guard's clear (JobLaunch::UnwindGuard): the launch for `a`, in any phase, goes to
+// None, so a throw between the take and the open leaves no launch waiting.
+static void drop_launch_noexcept(const JobRec::Admission& a) noexcept {
+    JobRec::instance().dropLaunch(a);
 }
 
-// The name execute hands InputFile (leading slash added); empty for no path.
-static std::string job_open_name(const char* path) {
-    if (path == nullptr || path[0] == '\0') {
-        return std::string();
+// The SD-relative form of a canonical SD path ("/sd/a.nc" -> "/a.nc"); any other path as is.
+static const char* sd_shown(const char* path) {
+    if (std::strncmp(path, "/sd/", 4) == 0) {
+        return path + 3;
     }
-    return (path[0] == '/') ? std::string(path) : ("/" + std::string(path));
+    return path;
 }
 
-std::string protocol_job_pin_path(const char* fs, const char* path) {
-    std::string full = job_open_name(path);
-    if (full.empty()) {
-        return full;  // nothing to open, nothing to pin
-    }
-    return canonicalPath(full.c_str(), fs);  // as InputFile's FluidPath resolves it
+// The path a launch's log lines and the OLED show: SD-relative for an SD launch ("/sd/a.nc" ->
+// "/a.nc", the form Studio matches), else the canonical path.
+static const char* launch_shown(const JobRec::LaunchSpec& spec) {
+    return spec.fs == JobRec::LaunchFs::Sd ? sd_shown(spec.path) : spec.path;
 }
 
-JobLaunch::Result protocol_execute_job_file(const char*                fs,
-                                            const char*                path,
-                                            WebUI::AuthenticationLevel auth_level,
-                                            Channel&                   out,
-                                            const JobRec::Admission&   a,
-                                            bool                       after_homing,
-                                            Error&                     openErr) {
+JobLaunch::Result protocol_execute_job_file(const JobRec::LaunchTicket& t, bool after_homing, Error& openErr) {
     openErr = Error::Ok;
-    std::string full = job_open_name(path);
-    InputFile* infile = nullptr;
-    // Spec 8.4: what execute re-checks for an API start (execute calls this only
-    // for one), read here on this task immediately before the open, outside the
-    // record's critical section. The generation is read first, so a mount the
-    // stat itself makes cannot count against the check (a mount bumps it only
-    // when the card was not mounted, and then the generation already moved at
-    // the unmount, so the start mismatches either way). It is read again after
-    // the filesystem work (PR 4 gate, R3): a media change during the stat
-    // reports a generation no admission holds (execCheckAcross), so a size read
-    // from a swapped card can never pass. The size is of the file open() opens:
-    // the same name and fs, and the same throwing FluidPath construction
-    // FileStream uses, so a failed mount leaves no half-built path (the
-    // error_code form returns early yet still runs ~FluidPath). A plain read: no
-    // fsmut wrapper and no reservation. Nothing escapes: any throw (no card,
-    // bad_alloc) leaves the size unknown, a Mismatch, and so the existing open
-    // failure.
-    auto stat = [&]() -> JobRec::ExecCheck {
-        const uint32_t before = MediaGen::current();
-        bool           known  = false;
-        uint32_t       size   = 0;
-        if (!full.empty()) {
-            try {
-                FluidPath       fp { full.c_str(), fs };
-                std::error_code ec;
-                auto            n = stdfs::file_size(fp, ec);
-                if (!ec && n <= UINT32_MAX) {
-                    known = true;
-                    size  = static_cast<uint32_t>(n);
-                }
-            } catch (...) {
-                known = false;
-            }
+    // Ruling 9: every launch opens with allChannels and LEVEL_ADMIN (InputFile never reads
+    // either; the requesting channel may be gone by now). The path is the launch's canonical one
+    // ("/sd/...", "/littlefs/..."), a fixed buffer in the caller's static ticket: no allocation.
+    const JobRec::Admission& a    = t.handle;
+    const char*              full = t.spec.path;
+    const char*              fs   = t.spec.fs == JobRec::LaunchFs::Sd ? "sd" : "";
+    InputFile*               infile = nullptr;
+    // Spec 2.7 step 4, 9.6: an SD launch runs check, open and sameCard under MediaLock
+    // (JobLaunch::execute takes it). Lock order: this task never reaches here inside
+    // with_poller_suspended or between stop_polling and start_polling.
+    // Plan finding 2: the last FluidPath reference's destructor redraws the OLED menu
+    // (print_current_menu, which takes the SD arena lock), and nothing under MediaLock may
+    // take the arena lock. So sdRef, declared before execute and emplaced by check first
+    // thing for every SD launch, holds a reference across the whole locked section: the
+    // stat's FluidPath, a failed `new InputFile`'s and discard()'s are never the last one.
+    // sdRef dies after execute has released the lock. A failed mount leaves it empty (no
+    // reference taken); check then fails the launch with no stat and no open (review fix 1).
+    const bool               onSd = t.spec.fs == JobRec::LaunchFs::Sd;
+    std::optional<FluidPath> sdRef;
+    std::string              openWhat;  // a failed open's filesystem error, logged after the lock
+    // Spec 8.4: what execute re-checks before the open, read here on this task outside the
+    // record's critical section. An SD start, under the media lock: the card generation
+    // (JobLaunch::sdCheck), and for an API start (needSize) the size of the file open()
+    // opens. Review fix 1: with no SD reference (the sdRef mount failed, or bad_alloc) no
+    // stat or open runs: a mount they made later would leave their FluidPath as the last
+    // reference, destroyed under the lock. The check reports kNoMediaGen (a Mismatch, J4/J5)
+    // and the failure is the card's (error:60, "microSD card not detected"). The generation
+    // is read after the sdRef mount, and again after the stat (PR 4 gate, R3): a media change
+    // during the stat reports a generation no admission holds, so a size read from a swapped
+    // card can never pass. A LocalFS start (an API start only reaches here) compares no SD
+    // generation (spec 9.6). The stat uses the same name and fs, and the same throwing
+    // FluidPath construction FileStream uses. A plain read: no fsmut wrapper and no
+    // reservation. Nothing escapes: any throw (no card, bad_alloc) leaves the size unknown,
+    // a Mismatch for an API start, and so the existing open failure.
+    auto statSize = [&](bool& known, uint32_t& size) {
+        known = false;
+        size  = 0;
+        if (full[0] == '\0') {
+            return;
         }
-        return JobLaunch::execCheckAcross(before, MediaGen::current(), known, size);
+        try {
+            FluidPath       fp { full, fs };
+            std::error_code ec;
+            auto            n = stdfs::file_size(fp, ec);
+            if (!ec && n <= UINT32_MAX) {
+                known = true;
+                size  = static_cast<uint32_t>(n);
+            }
+        } catch (...) {
+            known = false;
+        }
     };
+    auto check = [&](bool needSize) -> JobRec::ExecCheck {
+        bool     known = false;
+        uint32_t size  = 0;
+        if (!onSd) {
+            const uint32_t gen = MediaGen::current();  // unused by beginExecute: no has_media
+            if (needSize) {
+                statSize(known, size);
+            }
+            return JobRec::ExecCheck { gen, known, size };
+        }
+        // The throwing form inside a try: a failed mount or bad_alloc leaves sdRef empty
+        // (no reference taken) and escapes nothing.
+        try {
+            sdRef.emplace("/sd", "sd");
+        } catch (...) {}
+        if (!sdRef) {
+            openErr = Error::FsFailedMount;
+            return JobLaunch::sdCheck(false, false, false, 0, 0, false, 0);
+        }
+        const bool     blind_before = MediaGen::blind();
+        const uint32_t before       = MediaGen::current();
+        if (needSize) {
+            statSize(known, size);
+        }
+        const bool blind_after = MediaGen::blind();
+        return JobLaunch::sdCheck(true, blind_before, blind_after, before, MediaGen::current(), known, size);
+    };
+    // Spec 9.6, 11 item 3: after the open, still under the lock, the card must be the one
+    // the start admitted and the card detect not blind; otherwise execute discards the file.
+    auto sameCard = [](uint32_t gen) -> bool { return JobLaunch::cardUnchanged(MediaGen::current(), MediaGen::blind(), gen); };
     auto       open   = [&]() -> bool {
-        if (full.empty()) {
+        if (full[0] == '\0') {
             openErr = Error::InvalidValue;
             return false;
         }
         try {
-            infile = new InputFile(fs, full.c_str(), auth_level, out, a);
+            infile = new InputFile(fs, full, WebUI::AuthenticationLevel::LEVEL_ADMIN, allChannels, a);
             return true;
         } catch (const std::filesystem::filesystem_error& e) {
             openErr = Error::FsFailedMount;
+            // Logged after execute, outside the media lock (an SD open runs under it).
             try {
-                log_error("Cannot open file: " << full << " (" << e.what() << ")");
-            } catch (...) {}  // I1: the log allocates; out of memory it must not escape the open
+                openWhat = e.what();
+            } catch (...) {}  // I1: the copy allocates; out of memory it must not escape the open
         } catch (Error err) {
             openErr = err;
         } catch (...) {
@@ -282,10 +308,16 @@ JobLaunch::Result protocol_execute_job_file(const char*                fs,
         delete infile;
         infile = nullptr;
     };
-    JobLaunch::Result r = JobLaunch::execute(JobRec::instance(), a, after_homing, stat, open, discard);
+    JobLaunch::Result r = JobLaunch::execute(JobRec::instance(), a, after_homing, MediaLock::mutex(), check, sameCard, open, discard);
+    sdRef.reset();  // after the lock: this may be the last SD reference (menu redraw)
+    if (!openWhat.empty()) {
+        try {
+            log_error("Cannot open file: " << full << " (" << openWhat << ")");
+        } catch (...) {}  // I1: the log allocates; out of memory it must not escape the launch
+    }
     if (r == JobLaunch::Result::OpenFailed && openErr == Error::Ok) {
-        // Spec 8.4: the re-check ended the record before any open was tried.
-        // Reported as the failed open it stands for; nothing card-related.
+        // Spec 8.4: the re-check ended the record before any open was tried, or the
+        // card changed during the open. Reported as the failed open it stands for.
         openErr = Error::FsFailedOpenFile;
     }
     if (r == JobLaunch::Result::Opened) {
@@ -332,44 +364,146 @@ JobLaunch::Result protocol_execute_job_file(const char*                fs,
     return r;
 }
 
-void protocol_run_pending_file_after_homing() {
-    if (!PendingFileRun::has()) {
-        return;  // homing was a bare $H / unrelated — nothing to run
+// The open-failure popup of a launch, as the menu launchers showed it before the open moved here.
+static void launch_open_failed_popup(Error openErr) noexcept {
+    popup_best_effort(openErr == Error::FsFailedMount ? "microSD card not\ndetected" : "Cannot open\nSD file", 3000);
+}
+
+// The launch that waited for homing opens here, on the protocol task (final review F2): homing's
+// end only published it (OpenAfterHome). A bare $H, or a launch a reset or a cancel already
+// dropped, opens nothing. An alarm or a door since homing ended: the run ends as a failed open
+// after homing (J5), and nothing opens outside Idle.
+static void protocol_open_after_homing() {
+    static JobRec::LaunchTicket s_launch;  // a static: never a 280-byte local on this task
+    const JobRec::LaunchTake    take = JobRec::instance().takeOpenAfterHome(sys.state == State::Idle, s_launch);
+    if (take == JobRec::LaunchTake::Abandoned) {
+        // takeOpenAfterHome ended the record (J5). Studio matches this line: keep its text.
+        log_error("Cannot open SD file after homing: " << launch_shown(s_launch.spec) << " (" << errorString(Error::IdleError) << ")");
+        popup_best_effort("Could not open\nfile after homing", 3000);
+        return;
     }
-    JobRec::Admission a;
-    std::string       path = PendingFileRun::take(a);  // consume (clears)
-    // Final review, I1: an unwind before the open below ends this admission (J5).
-    JobLaunch::UnwindGuard unwind(JobRec::instance(), a, PendingFileRun::clearIf);
+    if (take != JobRec::LaunchTake::Open) {
+        return;  // None, or Dropped
+    }
+    // Final review, I1: an unwind before the open below drops the launch and ends this
+    // admission (J5).
+    JobLaunch::UnwindGuard unwind(JobRec::instance(), s_launch.handle, drop_launch_noexcept);
+    const char*            shown = launch_shown(s_launch.spec);
     if (config->_oled) {
         config->_oled->clear_popup();  // dismiss "Homing before file run…"
     }
-    log_info("Running file after homing: " << path);
-    if (!path.empty() && config->_oled && config->_oled->_menu) {
-        std::string slashed = (path[0] == '/') ? path : ("/" + path);
-        config->_oled->_menu->set_completed_file(slashed.c_str());
+    // Studio matches this line and the failure below (BT_SVG LineClassifier.cpp): keep their text.
+    log_info("Running file after homing: " << shown);
+    if (s_launch.spec.fs == JobRec::LaunchFs::Sd && config->_oled && config->_oled->_menu) {
+        config->_oled->_menu->set_completed_file(s_launch.spec.path);  // canonical; Menu logs it SD-relative
     }
-    Error openErr;
-    switch (protocol_execute_job_file("sd", path.c_str(), WebUI::AuthenticationLevel::LEVEL_ADMIN, allChannels, a, true, openErr)) {
+    Error openErr = Error::Ok;
+    switch (protocol_execute_job_file(s_launch, true, openErr)) {
         case JobLaunch::Result::Opened:
         case JobLaunch::Result::Stale:  // a reset or a newer admission retired it: report nothing
             break;
         case JobLaunch::Result::OpenFailed:  // d3 J5, made by execute
-            log_error("Cannot open SD file after homing: " << path << " (" << errorString(openErr) << ")");
+            log_error("Cannot open SD file after homing: " << shown << " (" << errorString(openErr) << ")");
             popup_best_effort("Could not open\nfile after homing", 3000);
             break;
     }
 }
 
-void protocol_on_homing_failed() {
-    JobRec::instance().onHomingFailed((int32_t)rtAlarm);  // d3 J6/J19; Homing::fail set rtAlarm just before
-    if (!PendingFileRun::has()) {
+// Spec 2.7 step 4: the protocol task launches every job, at the top of a pass, after the release.
+// A launcher (a line, a menu press, the API) only installs the job and its launch (step 3); here
+// the Ready launch is taken, then homed first (an SD launch on an unhomed machine) or opened. A
+// launch whose homing ended (OpenAfterHome) opens here too.
+// The ticket is a static (Global Constraints: about 280 bytes, never a local on this task).
+static void protocol_launch_ready() {
+    if (!JobRec::instance().launchReadyHint()) {
         return;
     }
-    PendingFileRun::clear();
-    if (config->_oled) {
-        config->_oled->clear_popup();
+    // Final review F1: a reset raised (mc_reset) but not yet serviced launches nothing. Draining
+    // events can raise rtReset after this pass's reset check; protocol_exec_rt_system services it
+    // on this pass (onReset then drops the launch) before the next pass gets here.
+    if (rtReset || sys.abort) {
+        return;
     }
-    popup_best_effort("Homing before file\nrun unsuccessful", 3000);
+    protocol_open_after_homing();
+    static JobRec::LaunchTicket s_launch;
+    const bool                  homed         = config->_axes->_homed;
+    const bool                  canHome       = config->_kinematics->canHome(0);
+    const bool                  hasRealCycles = config->_axes->hasRealHomingCycles();
+    const bool                  eggbot        = config->getMachineType() == Machine::MachineType::EggBot;
+    const bool                  wantHome      = protocol_should_home_before_run(homed, canHome, hasRealCycles, eggbot);
+    const JobRec::LaunchTake    take          = JobRec::instance().takeLaunch(wantHome, sys.state == State::Idle, s_launch);
+    if (take == JobRec::LaunchTake::Abandoned) {
+        // Ruling 18: an alarm or a door between the install and this pass. takeLaunch ended the
+        // record (J4, open_failed); nothing homes or opens outside Idle.
+        log_warn("File run abandoned: machine not idle: " << launch_shown(s_launch.spec));
+        return;
+    }
+    if (take != JobRec::LaunchTake::Home && take != JobRec::LaunchTake::Open) {
+        return;  // None, or Dropped (a reset or a cancel retired it first)
+    }
+    // Finding 3c: from the take to the open, an unwind (bad_alloc from a log line or a popup)
+    // drops the launch and ends the admission (J4, or J5 once homing started), so no Accepted
+    // record is left with an AwaitingHome phase.
+    JobLaunch::UnwindGuard unwind(JobRec::instance(), s_launch.handle, drop_launch_noexcept);
+    const char*            shown = launch_shown(s_launch.spec);
+    if (take == JobRec::LaunchTake::Home) {
+        // Studio matches this line (BT_SVG LineClassifier.cpp): keep its text.
+        log_info("Unhomed - homing before file run: " << shown);
+        popup_best_effort("Homing before file run...", 0);
+        // d3 J2, for this launch only (ruling 14). False: an apiCancel on wifi_task (J15a) dropped
+        // the launch after the take and ended its record, so nothing homes.
+        if (!JobRec::instance().onHomingStarted(s_launch.handle)) {
+            if (config->_oled) {
+                config->_oled->clear_popup();  // dismiss "Homing before file run..."
+            }
+            return;
+        }
+        Machine::Homing::run_cycles(Machine::Homing::AllCycles);
+        // run_cycles can return without starting a cycle and without calling Homing::done or
+        // Homing::fail (no cycle defined for the homing axes, for one). Nothing would then open
+        // the file or end its record, and a record left in Homing refuses every later start and
+        // upload on an Idle machine (K11). If the machine is not homing and the launch still waits
+        // for homing, the run ends here as a failed open. (A homing that already finished inside
+        // run_cycles has published the launch, OpenAfterHome, so this leaves it alone.)
+        if (sys.state != State::Homing && JobRec::instance().dropAwaitingHome(s_launch.handle)) {
+            JobRec::instance().onOpenAfterHomingFailed(s_launch.handle);
+            log_warn("Homing did not start; file run abandoned: " << shown);
+            popup_best_effort("Cannot home.\nFile not run.", 3000);
+        }
+        return;
+    }
+    // Ruling 10: every SD open notes the OLED's completed file first (canonical; logged SD-relative).
+    if (s_launch.spec.fs == JobRec::LaunchFs::Sd && config->_oled && config->_oled->_menu) {
+        config->_oled->_menu->set_completed_file(s_launch.spec.path);  // canonical; Menu logs it SD-relative
+    }
+    Error openErr = Error::Ok;
+    switch (protocol_execute_job_file(s_launch, false, openErr)) {
+        case JobLaunch::Result::Opened:
+        case JobLaunch::Result::Stale:  // a reset or a newer admission retired it: report nothing
+            break;
+        case JobLaunch::Result::OpenFailed:  // d3 J4, made by execute
+            log_error("Cannot open SD file: " << shown << " (" << errorString(openErr) << ")");
+            launch_open_failed_popup(openErr);
+            break;
+    }
+}
+
+// Homing::done: publish the launch that waited for homing (AwaitingHome -> OpenAfterHome, checked
+// by handle and record under the record lock). Nothing opens or registers here: Homing::done can
+// run on wifi_task (a /command [ESP222] pumps realtime events). The protocol loop opens it.
+void protocol_on_homing_done() {
+    JobRec::instance().onHomingDone();
+}
+
+void protocol_on_homing_failed() {
+    // d3 J6/J19; Homing::fail set rtAlarm just before. When it ends the job's record it also
+    // drops the job's AwaitingHome launch (ruling 13), and only then is there a popup to show.
+    if (JobRec::instance().onHomingFailed((int32_t)rtAlarm)) {
+        if (config->_oled) {
+            config->_oled->clear_popup();
+        }
+        popup_best_effort("Homing before file\nrun unsuccessful", 3000);
+    }
 }
 
 static int32_t idleEndTime = 0;
@@ -809,7 +943,9 @@ TaskHandle_t pollingTask = nullptr;
 
 char activeLine[Channel::maxLine];
 
-bool pollingPaused = false;
+std::atomic<bool> pollingPaused { false };
+std::atomic<bool> pollingParked { false };
+
 void polling_loop(void* unused) {
 #ifdef DEBUG_MEMORY_WATERMARKS
     uint32_t start_time = millis();
@@ -818,8 +954,11 @@ void polling_loop(void* unused) {
     for (; true; /*feedLoopWDT(), */ vTaskDelay(0)) {
         ++g_poll_hb;  //  poller liveness: frozen here == polling task wedged
 
-        // Polling is paused when xmodem is using a channel for binary upload
-        if (pollingPaused) {
+        // Polling is paused when xmodem is using a channel for binary upload.
+        // Acknowledge first (XmodemPause waits for it): from here until polling
+        // resumes, this task reads no channel input.
+        if (pollingPaused) {  // atomic load
+            pollingParked.store(true);
             // Keep display alive during xmodem transfers.
             // INVARIANT ( F2): the poller is the only task that flushes
             // the OLED or draws the busy overlay, paused or not; the protocol
@@ -885,7 +1024,13 @@ void polling_loop(void* unused) {
         // Polling without an argument both checks for realtime characters and
         // returns a line-oriented command if one is ready.
         g_poll_phase = 4;           //  pollChannels(activeLine) — input read
-        activeChannel.store(pollChannels(activeLine));
+        Channel* lineChannel = pollChannels(activeLine);
+        if (lineChannel) {
+            // The line's own refusal travels with it (L1): taken now, before the
+            // line is published, not by the protocol task after a flushRx.
+            activeLineOverflow.store(lineChannel->takeLineOverflow());
+        }
+        activeChannel.store(lineChannel);
         g_poll_phase = 0;           //  idle top of loop
 #ifdef DEBUG_MEMORY_WATERMARKS
         if (millis() - start_time >= DEBUG_MEMORY_WM_TIME_MS) {
@@ -1174,6 +1319,117 @@ void start_polling() {
     }
 }
 
+// True when a startup line is configured, so a machine with none never takes a Startup claim.
+static bool has_startup_lines() {
+    for (int i = 0; i < config->_macros->n_startup_lines; i++) {
+        if (config->_macros->startup_line(i).length()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Frees the operation slot once its claim is done and the machine is quiet (spec 2.3). A free
+// that installs the deferred Startup claim runs the startup lines under it here.
+//
+// The rollback (spec 9.4): a job that ended before its first line, whose start removed the file's
+// completion mark, gets the mark back before its slot is freed. `allowRollback` is false only at
+// loop entry (ruling 3): the poller may still be suspended holding MediaLock there (stop_polling),
+// so no put-back may run; releaseSlotCandidate answers Held while a rollback is pending, so such a
+// slot is not freed there either, and the first in-loop pass rolls it back.
+static void protocol_release_slot(bool allowRollback) {
+    JobRec::Machine& m = JobRec::instance();
+    // F3: the candidate first (its owner already done), then the sample, then the revalidating
+    // free. An owner on another task posts its event before it sets done, so a done set after
+    // the candidate waits for the next pass's sample instead of riding this one.
+    const JobRec::SlotCandidate c = m.slotReleaseCandidate();
+    if (c.id == 0) {
+        return;
+    }
+    JobRec::SlotQuiet q {
+        plan_get_current_block() == nullptr,
+        event_queue == nullptr || uxQueueMessagesWaiting(event_queue) == 0,
+        sys.state,
+    };
+    if (allowRollback && m.rollbackPending(c)) {
+        // Taken only on a quiet sample, and revalidated against the candidate under the record
+        // lock (takeRollback), once. The put-back renames under MediaLock (never inside a poller
+        // suspension: this is the loop body), only on the card the start stripped it on. Then this
+        // pass returns: the rename takes milliseconds, so the slot is freed on the next pass with
+        // a fresh quiet sample (finding 3b), never on this one's.
+        StartPrep::Work& w = StartFw::loopWork();  // the protocol-task scratch, never a local on its stack
+        if (q.plannerEmpty && q.eventsEmpty && JobRec::slotStateQuiet(q.state) && m.takeRollback(c, w.spec)) {
+            StartFw::PortCtx ctx;  // before the lock (taken inside putBack): any SD reference outlives it
+            StartPrep::Ports p = StartFw::ports();
+            p.ctx              = &ctx;
+            if (!StartPrep::putBack(w, MediaLock::mutex(), p)) {
+                StartFw::logPutBackFailed(w.spec);  // ruling 2: a card change or an existing marked sibling
+            }
+        }
+        return;
+    }
+    uint32_t startupId = 0;
+    if (m.releaseSlotCandidate(c, q, startupId) == JobRec::SlotRelease::FreedForStartup) {
+        JobRec::SlotClaim startup = JobRec::SlotClaim::adopt(m, startupId);
+        settings_execute_startup();
+    }
+}
+
+// The finish (spec 9.5, 2.3, K6): a file job whose end of file was latched ends once the
+// machine has run out its moves (Idle, drained), or in a quiet Alarm (K6, ruling 6). Runs
+// immediately before each in-loop protocol_release_slot(true), never at loop entry, so the job's
+// slot is still held while its ✓ is written, and never inside a poller suspension (spec 9.6).
+// takeFinish copies the job's end out of the record's critical section; the ✓ rename then runs
+// under the media lock on the card the job started on (StartFw::mark, Codex C5). At the finish
+// only, an older ✓ copy of the file is replaced by the newly plotted one (ruling 8). A mark lost
+// to a card change is not retried (ruling 4). The release in the same pass frees the slot on its
+// own fresh sample.
+static void protocol_finish_job() {
+    // A reset (Ctrl-X: mc_reset sets rtReset from a drained event) or an alarm raised but not yet
+    // serviced is handled first, on the next pass (codex-verify #2): the finish never decides
+    // ahead of it. rtAlarm is cleared only after sys.state is Alarm.
+    if (rtReset || rtAlarm != ExecAlarm::None) {
+        return;
+    }
+    if (!JobRec::slotStateQuiet(sys.state) || plan_get_current_block() != nullptr) {
+        return;
+    }
+    static JobRec::FinishTicket s_finish;  // about 285 bytes: never a local on the protocol task's stack
+    JobRec::SlotQuiet           q {
+        plan_get_current_block() == nullptr,
+        event_queue == nullptr || uxQueueMessagesWaiting(event_queue) == 0,
+        sys.state,
+    };
+    switch (JobRec::instance().takeFinish(q, CompletionMark::completion_marking_enabled(), s_finish)) {
+        case JobRec::FinishTake::Finished:
+            break;
+        case JobRec::FinishTake::AlarmEnded:
+            if (s_finish.spec.path[0] != '\0') {
+                log_info("File job ended in alarm: " << launch_shown(s_finish.spec));
+            } else {
+                log_info("File job ended in alarm");  // no launch of its own: no name
+            }
+            return;
+        case JobRec::FinishTake::None:
+            return;
+    }
+    if (!s_finish.mark) {
+        return;
+    }
+    StartPrep::Work& w = StartFw::loopWork();  // the one protocol-task scratch, never a local on its stack
+    w.spec             = s_finish.spec;
+    const StartPrep::MarkStep step = StartFw::mark(w, MarkKind::Done, StartPrep::Overwrite::SupersededDone);
+    if (step == StartPrep::MarkStep::Renamed || step == StartPrep::MarkStep::Replaced) {
+        // The name the mark produced, canonical ("/sd/✓a.nc"); Menu logs it SD-relative.
+        if (config->_oled && config->_oled->_menu) {
+            config->_oled->_menu->set_completed_file(w.other);
+        }
+    }
+    if (step != StartPrep::MarkStep::Renamed) {
+        StartFw::logMarkStep(w.spec, w.other, step);
+    }
+}
+
 static void check_startup_state() {
 #ifdef ENABLE_WIFI
     // ( HC-28) A cancel from a settled unsynchronised hold raises no alarm,
@@ -1220,7 +1476,19 @@ static void check_startup_state() {
         } else {
             // All systems go!
             sys.state = State::Idle;
-            settings_execute_startup();  // Execute startup script.
+            // Execute startup script, under a Startup claim (spec 2.3, K5). With the slot held
+            // (an upload that outlived the reset) the lines wait, and protocol_release_slot
+            // runs them when that operation ends.
+            if (has_startup_lines()) {
+                JobRec::Machine& m  = JobRec::instance();
+                uint32_t         id = m.beginStartupLines();
+                if (id) {
+                    JobRec::SlotClaim startup = JobRec::SlotClaim::adopt(m, id);
+                    settings_execute_startup();
+                } else {
+                    log_info("Startup lines wait for the current operation");
+                }
+            }
         }
     }
 }
@@ -1286,8 +1554,8 @@ static void pair_menu_edit(Menu* menu, const std::function<void()>& pre, const s
 // (the user pressed Back, or never came back) must still have its code
 // shown. The Service publishes CodeFlow::keyedSeq lock-free after every
 // withBook; a change opens the pair screen (without touching the window)
-// once the machine can show it: Idle, no file job, no non-terminal job
-// record, no line waiting on a channel, a usable display, no popup or busy
+// once the machine can show it: Idle, no file job, the operation slot free,
+// no line waiting on a channel, a usable display, no popup or busy
 // screen, not jogging. A change that cannot be shown within
 // a Keyed period (kKeyedMs) is dropped: that session has ended by then.
 // Runs on the protocol task, which owns menu navigation.
@@ -1319,11 +1587,11 @@ static void protocol_pair_autoshow() {
         return;
     }
     Menu* menu = oled->_menu;
-    // Plotting comes first: also hold off while any job record is live
-    // (a job between lines can read Idle) and while a channel has a line
+    // Plotting comes first: also hold off while the operation slot is held
+    // (a job between lines can read Idle; so can a pairing write or an upload) and while a channel has a line
     // waiting for dispatch (a host streaming G-code).
     if (sys.state != State::Idle || oled->is_file_job_running() || oled->showing_popup() || oled->isBusy() ||
-        oled->get_jog_state() != JogState::Idle || menu->is_jogging_menu() || JobRec::instance().hasNonTerminal() ||
+        oled->get_jog_state() != JogState::Idle || menu->is_jogging_menu() || JobRec::instance().slotHeld() ||
         activeChannel.load() != nullptr) {
         return;  // still pending
     }
@@ -1338,6 +1606,15 @@ static void protocol_pair_autoshow() {
 void protocol_main_loop() {
     static const bool jobRecBooted = (jobRecBoot(), true); (void)jobRecBooted;  // d3 J20: once per power-on; this loop is re-entered after every reset (Main.cpp loop())
     log_debug("Running task from core:" << xPortGetCoreID());
+    // The reset that re-entered this loop flushed inputBuffer (Main.cpp), so a macro's remaining
+    // lines never come: drop its claim. A startup deferral from before the reset is stale (K5):
+    // drop it, so this free installs no Startup claim and check_startup_state runs the lines.
+    // Then free the slot if the machine is quiet. Never a rollback here (ruling 3): the poller may
+    // still be suspended holding MediaLock; a slot whose mark is to be put back stays held until
+    // the first pass of the loop.
+    MacroSlot::abandon();
+    JobRec::instance().discardStartupPending();
+    protocol_release_slot(false);
     check_startup_state();
     start_polling();
 
@@ -1354,6 +1631,13 @@ void protocol_main_loop() {
 #ifdef CORE0_WDT
         do_heartbeat();
 #endif
+        // Free a finished operation before dispatch, so a line waiting at loop entry (Studio's
+        // $X after a stop) never meets the claim of a job a reset already ended. Then launch an
+        // installed job (spec 2.7 step 4): home first, or open it, here and nowhere else.
+        protocol_finish_job();
+        protocol_release_slot(true);
+        protocol_launch_ready();
+
         // ( SF-3) Snapshot the atomic once. The kill-drain (Serial.cpp
         // pollLine) defers freeing a channel while it is the active one, so this
         // pointer stays valid through the dispatch below; clearing it at the end
@@ -1374,10 +1658,17 @@ void protocol_main_loop() {
                 config->_oled->busyPing();
             }
 
-            Error status_code = execute_line(activeLine, *ch, WebUI::AuthenticationLevel::LEVEL_GUEST);
+            Error status_code =
+                activeLineOverflow.load() ? Error::Overflow : execute_line(activeLine, *ch, WebUI::AuthenticationLevel::LEVEL_GUEST);
 
             // Tell the channel that the line has been processed.
             ch->ack(status_code);
+
+            // A macro's claim ends with its last line. inputIdle() is race-free only here, while
+            // the poller reads realtime bytes only for the active line.
+            if (ch->isMacroInput()) {
+                MacroSlot::lineReturned(ch->inputIdle());
+            }
 
             // Tell the input polling task that the line has been processed,
             // so it can give us another one when available
@@ -1398,6 +1689,9 @@ void protocol_main_loop() {
             stop_polling();
             return;  // Bail to main() program loop to reset system.
         }
+
+        protocol_finish_job();
+        protocol_release_slot(true);  // the line this pass ran, now that realtime work has run
 
         // check to see if we should disable the stepper drivers
         // If idleEndTime is 0, no disable is pending.
@@ -1507,6 +1801,11 @@ static void protocol_do_alarm() {
     if (spindle->_off_on_alarm) {
         spindle->stop();
     }
+    // d3 J17a/J19a (its J19a drops the launch); no InputFile-registered query exists, so false.
+    // Noted BEFORE the state changes: serviced from wifi_task's realtime pump, the protocol
+    // loop's takeFinish could otherwise see a quiet Alarm with pending_alarm still none and end
+    // the job cancelled (J18) instead of failed (J17).
+    JobRec::instance().onAlarm((int32_t)rtAlarm, false);
     sys.state = State::Alarm;  // Set system alarm state
     //  Push the Alarm edge on core 1 before the hard/soft-limit blocking
     // loop at :685 (whose comment says it deliberately keeps servicing "reset and
@@ -1521,7 +1820,6 @@ static void protocol_do_alarm() {
     }
 #endif
     alarm_msg(rtAlarm);
-    if (JobRec::instance().onAlarm((int32_t)rtAlarm, false)) PendingFileRun::clear();  // d3 J17a/J19a; no InputFile-registered query exists, so false
     if (rtAlarm == ExecAlarm::HardLimit || rtAlarm == ExecAlarm::SoftLimit) {
         if(rtAlarm == ExecAlarm::SoftLimit){
           report_error_message(Message::SoftLimitLock);
@@ -1634,6 +1932,11 @@ static void protocol_do_safety_door() {
         // If jogging, leave the safety door event pending until the jog cancel completes
         rtSafetyDoor = false;
         sys.state    = State::SafetyDoor;
+        // Ruling 12: opening the door is the operator joining the hold, whether it starts one or
+        // lands on an existing hold (an API pause included). A hold settled by the API stops
+        // being API-resumable, and one still settling will not become so: after the door
+        // closes, only the operator's cycle start restarts the job.
+        JobRec::instance().onOperatorHoldRequested();
     }
     // NOTE: This flag doesn't change when the door closes, unlike sys.state. Ensures any parking motions
     // are executed if the door switch closes and the state returns to HOLD.
@@ -1991,123 +2294,93 @@ static void protocol_do_card_detect(void* arg) {
     // Do nothing, use update() in CardDetectPin instead
 }
 
-// Admission for an OLED launcher (spec 5.1): selected file, Run Latest, Run
-// Again, Run Next. The machine state is read at the admit call. A refusal (the
-// machine not Idle, a job admitted or active, or an upload holding the card,
-// spec 5.6) shows the busy popup and changes nothing.
-static bool admit_menu_launch(const char* path, JobRec::Admission& a) {
-    JobRec::AdmitResult r;
-    {
-        // Spec 8.3: pinned until the open. Building the pin path allocates; out of
-        // memory there (PR 4 gate, R5) refuses the launch like a busy machine,
-        // before any admission, so nothing is recorded or pinned. The handler only
-        // sets a flag. The refusal cannot throw: the literal line queues a pointer
-        // into a static FreeRTOS queue (no heap), and the popup, which does
-        // allocate (popup_msg builds strings and vectors), is best effort; both
-        // are inside a try that swallows any exception, so nothing escapes.
-        std::string pin;
-        bool        oom = false;
-        try {
-            pin = protocol_job_pin_path("sd", path);
-        } catch (const std::bad_alloc&) {
-            oom = true;
-        }
-        if (oom) {
-            try {
-                send_line(allChannels, "[MSG:WARN: Cannot run: out of memory]", true);
-                config->_oled->popup_msg("Machine busy", 3000);
-            } catch (...) {}
-            return false;
-        }
-        r = JobRec::instance().admit(JobRec::Origin::Menu, path, sys.state == State::Idle, a, JobRec::kNoMediaGen, pin.c_str());  // d3 J1
+// A menu start (spec 5.1): the selected file, Run Latest, Run Again, Run Next, under the
+// launcher's prep claim, which the admission converts to the job (spec 2.7). `request` is the
+// path the menu holds: card-relative (MenuPath::Card, the SD table's form, qualified with the
+// literal "/sd" mount, never through canonicalPath: codex-verify #3), or Run Again's remembered
+// canonical path (MenuPath::Canonical). The machine must be Idle first (finding 4: the busy popup).
+// Then StartFw::startMenu (spec 2.7 step 2, F4): under the media lock the card, the  strip (a
+// bare request falls back to its completion-marked copy) and the file's stat, each refusal
+// before any record or homing; then the admission (step 3, Origin::Menu), which re-reads the
+// machine state. A refused admission (not Idle, a job admitted or active, an upload holding the
+// card, spec 5.6, or what step 2 prepared changed since: a reset, the card, a blind period, a
+// pending reboot) is the busy popup, with the removed mark put back by StartPrep. Every other
+// refusal shows its menu popup (StartPrep::menuPopup). Installed: the protocol loop homes first
+// if needed, else opens it (step 4), noting the completed file (ruling 10). True when installed.
+// Runs on the protocol task with no poller suspension and no SD arena lock held (spec 9.6).
+// expectGen: the card generation the selection was made on (Run Next's short press), so a card
+// swapped since refuses busy (StartPrep, ruling 7); kNoMediaGen for a start with no such proof.
+static bool start_menu_file(const char*              request,
+                            const JobRec::SlotClaim& claim,
+                            uint32_t                 expectGen = JobRec::kNoMediaGen,
+                            StartFw::MenuPath        form      = StartFw::MenuPath::Card) {
+    const char* shown = request != nullptr ? request : "";
+    if (form == StartFw::MenuPath::Canonical) {
+        shown = sd_shown(shown);  // the log's SD-relative form
     }
-    if (r == JobRec::AdmitResult::Admitted) {
-        return true;
-    }
-    if (r == JobRec::AdmitResult::UploadReserved) {
-        log_info("Cannot run " << path << ": an upload is in progress");
-        config->_oled->popup_msg("Upload in\nprogress", 3000);
+    if (sys.state != State::Idle) {
+        config->_oled->popup_msg("Machine busy", 3000);
+        log_info("Cannot run " << shown << ": machine busy");
         return false;
     }
-    if (r == JobRec::AdmitResult::MutationReserved) {
-        log_info("Cannot run " << path << ": the file is being changed");  // then the busy popup below
+    JobRec::AdmitResult r       = JobRec::AdmitResult::NoSlot;  // set by the install
+    auto                install = [&](const JobRec::LaunchSpec& spec, const char* recordPath) -> bool {
+        JobRec::Admission a;
+        r = JobRec::instance().admit(claim, JobRec::Origin::Menu, recordPath, sys.state == State::Idle, a, spec);  // d3 J1
+        return r == JobRec::AdmitResult::Admitted;
+    };
+    const StartPrep::Outcome o = StartFw::startMenu(claim, request, form, expectGen, install);
+    if (o == StartPrep::Outcome::Installed) {
+        log_info("Menu start: " << shown);
+        return true;
     }
-    log_info("Cannot run " << path << ": machine busy");
+    switch (o) {
+        case StartPrep::Outcome::InstallRefused:
+            if (r == JobRec::AdmitResult::MutationReserved) {
+                log_info("Cannot run " << shown << ": the file is being changed");  // then the busy popup
+            } else {
+                log_info("Cannot run " << shown << ": machine busy");
+            }
+            break;
+        case StartPrep::Outcome::Busy:
+            log_info("Cannot run " << shown << ": machine busy");
+            break;
+        case StartPrep::Outcome::StripRefused:
+        case StartPrep::Outcome::StripFailed:
+            // The mark could not be removed: do not plot under a completed name.
+            log_error("CompletionMark: cannot prepare file to run: " << shown);
+            break;
+        default:
+            log_info("Cannot run " << shown << ": " << errorString(StartPrep::lineError(o)));
+            break;
+    }
+    // The too-long popup stays up until dismissed, as the SD browser's always has.
+    config->_oled->popup_msg(StartPrep::menuPopup(o), o == StartPrep::Outcome::TooLong ? 0 : 3000);  // non-null: not Installed
+    return false;
+}
+
+// A menu action that changes the machine takes the slot for its whole branch (spec 2.4, owner menu,
+// no renewal). Refused (the slot held by a job, a request, a line...): the busy popup is up and
+// the caller does nothing.
+static bool menu_claim(std::optional<JobRec::SlotClaim>& c, JobRec::SlotLabel label = JobRec::SlotLabel::Menu) {
+    c.emplace(JobRec::instance(), JobRec::SlotWho::of(JobRec::SlotOwner::Menu), label);
+    if (c->held()) {
+        return true;
+    }
     config->_oled->popup_msg("Machine busy", 3000);
     return false;
 }
 
-// The immediate open for an OLED launcher, through execute (J3, or J4 on a
-// failed open). Stale reports nothing.
-static void run_menu_launch(const char* path, const JobRec::Admission& a) {
-    Error openErr;
-    if (protocol_execute_job_file("sd", path, WebUI::AuthenticationLevel::LEVEL_ADMIN, allChannels, a, false, openErr) !=
-        JobLaunch::Result::OpenFailed) {
-        return;
-    }
-    log_error("Cannot open SD file: " << path << " (" << errorString(openErr) << ")");
-    popup_best_effort(openErr == Error::FsFailedMount ? "microSD card not\ndetected" : "Cannot open\nSD file", 3000);
-}
-
-// What an OLED launcher records before an immediate open.
-enum class MenuRunNote : uint8_t { Log, CompletedFile, CompletedFromRecent };
-
-// The admitted part of every OLED launch (spec 5.1): home first if needed, else note
-// the run and open it now. Final review, I1: the UnwindGuard ends the admission (J4,
-// or J5 once homing started) and clears the post-homing run it armed if anything
-// here throws before the file opens.
-static void execute_menu_launch(const char* path, const JobRec::Admission& a, MenuRunNote note) {
-    JobLaunch::UnwindGuard unwind(JobRec::instance(), a, PendingFileRun::clearIf);
-    if (protocol_home_before_run_if_needed(path, a)) {
-        return;  // Homing started; the file auto-runs on completion.
-    }
-    switch (note) {
-        case MenuRunNote::Log:
-            log_info("launch_sd_file: " << path);
-            break;
-        case MenuRunNote::CompletedFile:
-            log_info("Passing path to InputFile: " << path);
-            config->_oled->_menu->set_completed_file(path);
-            break;
-        case MenuRunNote::CompletedFromRecent:
-            config->_oled->_menu->set_completed_file_from_recent();  // store run file path
-            break;
-    }
-    run_menu_launch(path, a);
-}
-
-// Launches an SD gcode file by base-relative path. Strips any completion prefix,
-// constructs the InputFile, and registers it. Reports open failures via popups.
-// Does NOT set the completed-file path or home — callers own those.
-static void launch_sd_file(const char* path) {
-    if (path == nullptr || path[0] == '\0') {
-        config->_oled->popup_msg("Previously run file not found");
-        log_info("launch_sd_file: empty path");
-        return;
-    }
-    std::string stripped_storage;
-    const char* path_to_open = CompletionMark::resolve_with_strip(path, stripped_storage);
-    if (path_to_open == nullptr) {
-        // Unmark-at-start failed on an existing file; abort rather than plot
-        // under a ✓ name.
-        log_error("CompletionMark: cannot prepare file to run: " << path);
-        config->_oled->popup_msg("Cannot prepare\nfile to run", 3000);
-        return;
-    }
-    JobRec::Admission a;
-    if (!admit_menu_launch(path_to_open, a)) {
-        CompletionMark::restore_after_refused_start(stripped_storage);  // as legacy runFile 
-        return;
-    }
-    execute_menu_launch(path_to_open, a, MenuRunNote::Log);
-}
-
+// The menu pairing changes (Pair new device and the three confirms) call menu_claim with the
+// pairing label. The pair-screen rows (Confirm, Reject, Cancel, OK, Back) edit the flow book only
+// and do not claim.
 // Pairing menu (Settings > Pair new device / Paired devices / Forget all
 // devices / Allow open network access, and their confirms and the pair
 // screen). Returns true when the press was handled here. Runs on the protocol task; a Service change blocks for its NVS write,
 // which is fine because writes are refused while a job runs. The menu edits
 // and popup run with the polling task suspended, like the Wi-Fi toggle, and
 // the Service call itself runs with it resumed.
+
 static bool protocol_pairing_press() {
     Menu* menu = config->_oled->_menu;
 
@@ -2187,6 +2460,10 @@ static bool protocol_pairing_press() {
 
     if (menu->is_settings_menu()) {
         if (strcmp(name, kPairNewDeviceLabel) == 0) {
+            std::optional<JobRec::SlotClaim> claim;
+            if (!menu_claim(claim, JobRec::SlotLabel::Pairing)) {
+                return true;
+            }
             if (!Pairing::service().writeAllowedNow()) {
                 menuEdit([&] { config->_oled->popup_msg(Pairing::MenuText::txMessage(Pairing::Tx::Refused)); });
                 return true;
@@ -2247,19 +2524,31 @@ static bool protocol_pairing_press() {
         } else if (row != PairConfirmRow::Action) {
             // the text rows do nothing
         } else if (strcmp(name, kPairForgetConfirmLabel) == 0 && action == PairAction::ForgetOne) {
-            Pairing::Tx t = Pairing::service().forget(menu->pair_target());
+            std::optional<JobRec::SlotClaim> claim;
+            if (!menu_claim(claim, JobRec::SlotLabel::Pairing)) {
+                return true;
+            }
+            Pairing::Tx t = Pairing::service().forget(menu->pair_target(), *claim);
             menuEdit([&] {
                 menu->close_pair_confirm();
                 finish(t, "Device forgotten");
             });
         } else if (strcmp(name, kPairForgetAllConfirm) == 0 && action == PairAction::ForgetAll) {
-            Pairing::Tx t = Pairing::service().forgetAll();
+            std::optional<JobRec::SlotClaim> claim;
+            if (!menu_claim(claim, JobRec::SlotLabel::Pairing)) {
+                return true;
+            }
+            Pairing::Tx t = Pairing::service().forgetAll(*claim);
             menuEdit([&] {
                 menu->close_pair_confirm();
                 finish(t, "All devices forgotten");
             });
         } else if (strcmp(name, kPairAllowOpenConfirm) == 0 && action == PairAction::AllowOpen) {
-            Pairing::Tx t = Pairing::service().allowOpen();
+            std::optional<JobRec::SlotClaim> claim;
+            if (!menu_claim(claim, JobRec::SlotLabel::Pairing)) {
+                return true;
+            }
+            Pairing::Tx t = Pairing::service().allowOpen(*claim);
             menuEdit([&] {
                 menu->close_pair_confirm();
                 finish(t, "Open network access allowed");
@@ -2294,6 +2583,7 @@ static void protocol_do_enter() {
         log_info("Button dismissed during parking operation");
         if (sys.state == State::Cycle) {
             sys.deferredPauseRequest = true;
+            JobRec::instance().onOperatorHoldRequested();  // ruling 12: the button's hold is the operator's
             log_info("Pause request deferred until after parking completes");
         }
         return;  // Dismiss button press
@@ -2324,6 +2614,9 @@ static void protocol_do_enter() {
         // Normal user pause - no M0 pending
         config->_control->lock_enter();  // Prevent duplicate feedhold events
         sys.pauseRequested = true;        // Set flag for immediate feedback
+        // Ruling 12, as the realtime '!' and the feed-hold pin: latched before the send, which a
+        // full event queue drops.
+        JobRec::instance().onOperatorHoldRequested();
         protocol_send_event(&feedHoldEvent, true); // True -> Exhaust queue, do not decelerate
         log_info("Pause requested during cycle");
         return;
@@ -2344,6 +2637,9 @@ static void protocol_do_enter() {
         if (sys.parkingInProgress) {
             log_info("Button dismissed during parking operation (Hold:0 state)");
             sys.deferredPauseRequest = true;
+            // Ruling 12: the re-park this defers settles the record paused (J12); the operator
+            // asked for it, so it is not API-resumable.
+            JobRec::instance().onOperatorHoldRequested();
             log_info("Resume request deferred until after parking completes");
             return;  // Dismiss button press
         }
@@ -2377,6 +2673,10 @@ static void protocol_do_enter() {
         case State::ConfigAlarm:
             // Handle recovery config loading
             if (config && config->_oled && config->_oled->showing_popup()) {
+                std::optional<JobRec::SlotClaim> claim;
+                if (!menu_claim(claim)) {
+                    break;
+                }
                 copyRecoveryConfigAndRestart();
                 // Function will either restart or show error popup
             }
@@ -2453,12 +2753,13 @@ static void protocol_do_enter() {
                             // open) a same-named file at the card root instead .
                             char pathbuf[LIST_NAME_MAX_PATH];
                             bool path_ok = config->_oled->_menu->sd_table().fullPath(
-                                outFile, pathbuf, sizeof(pathbuf), /*includeCompletionMark=*/true);
+                                outFile, pathbuf, sizeof(pathbuf), /*includeMark=*/true);
                             arenaLock.unlock();
                             const bool fw = cls == sdfiles::FileClass::Firmware;
+                            std::optional<JobRec::SlotClaim> claim;
                             if (!path_ok) {
                                 config->_oled->popup_msg("Path too long", 3000);
-                            } else {
+                            } else if (menu_claim(claim)) {
                                 log_info((fw ? "Firmware" : "Config") << " selected: " << pathbuf);
                                 config->_oled->popup_msg(fw ? "Updating Firmware\nPlotter will restart..."
                                                             : "Updating Config File\nPlotter will restart...",
@@ -2476,38 +2777,28 @@ static void protocol_do_enter() {
                         } else {
                             char pathbuf[LIST_NAME_MAX_PATH];
                             bool path_ok = config->_oled->_menu->sd_table().fullPath(
-                                outFile, pathbuf, sizeof(pathbuf), /*includeCompletionMark=*/true);
+                                outFile, pathbuf, sizeof(pathbuf), /*includeMark=*/true);
+                            // The arena lock goes before the start: the start takes the media
+                            // lock, and nothing under it takes the arena lock (spec 9.6).
                             arenaLock.unlock();
+                            // Spec 2.7 step 1: the start's prep claim, before step 2.
+                            JobRec::SlotClaim claim(JobRec::instance(), JobRec::SlotWho::of(JobRec::SlotOwner::Menu),
+                                                    JobRec::SlotLabel::Prep);
                             if (!path_ok) {
                                 config->_oled->popup_msg("Path too long to run", 0);
+                            } else if (!claim.held()) {
+                                config->_oled->popup_msg("Machine busy", 3000);
                             } else {
-                                std::string stripped_storage;
-                                const char* path_to_open =
-                                    CompletionMark::resolve_with_strip(pathbuf, stripped_storage);
-                                if (path_to_open == nullptr) {
-                                    // Unmark-at-start failed; abort before stashing,
-                                    // homing, or opening — do not plot under a ✓ name.
-                                    log_error("CompletionMark: cannot prepare file to run: " << pathbuf);
-                                    config->_oled->popup_msg("Cannot prepare\nfile to run", 3000);
-                                } else {
-                                    JobRec::Admission a;
-                                    if (!admit_menu_launch(path_to_open, a)) {
-                                        // Refused (busy, an upload): the busy
-                                        // popup is up and nothing opens or homes. Put back the
-                                        // completion mark resolve_with_strip removed, as legacy
-                                        // runFile does .
-                                        CompletionMark::restore_after_refused_start(stripped_storage);
-                                    } else {
-                                        // Homing first if needed (completed-file set by
-                                        // protocol_run_pending_file_after_homing), else open now.
-                                        execute_menu_launch(path_to_open, a, MenuRunNote::CompletedFile);
-                                    }
-                                }
+                                start_menu_file(pathbuf, claim);
                             }
                         }
                     }
                     // act == None: nothing to do.
                 } else if (strcmp(config->_oled->_menu->get_selected()->display_name, "Home") == 0) {
+                    std::optional<JobRec::SlotClaim> claim;
+                    if (!menu_claim(claim)) {
+                        break;
+                    }
                     if (config->getMachineType() == Machine::MachineType::EggBot) { // motor power toggle for EggBot only
                         // Clear calibration state when toggling motor lock
                         clearRcServoCalibration();
@@ -2560,14 +2851,17 @@ static void protocol_do_enter() {
                     // write, StorageError) pairing alone was reset and the
                     // settings were not; repeating the reset finishes it.
                     // ($RST and $NVX never come here.)
-                    // The upload reservation is taken here and held through the
+                    // The menu claim is taken here and held through the
                     // pairing reset, settings_restore and the restart, and never
                     // released on success (the chip restarts): no job is admitted
-                    // and no SD upload starts while settings are erased. A refused
+                    // and no upload starts while settings are erased. A refused
                     // or failed reset leaves this scope (break), which releases it.
-                    JobRec::UploadReservation untilRestart(JobRec::instance());
+                    std::optional<JobRec::SlotClaim> claim;
+                    if (!menu_claim(claim)) {
+                        break;
+                    }
                     {
-                        Pairing::Tx pt = Pairing::service().resetForFactory(untilRestart);
+                        Pairing::Tx pt = Pairing::service().resetForFactory(*claim);
                         if (pt != Pairing::Tx::Ok) {
                             config->_oled->popup_msg(Pairing::MenuText::txMessage(pt));
                             break;
@@ -2596,6 +2890,10 @@ static void protocol_do_enter() {
                         config->_oled->refresh_display();
                         
                     } else if (strcmp(config->_oled->_menu->get_selected()->display_name, "Run Homing") == 0) {
+                        std::optional<JobRec::SlotClaim> claim;
+                        if (!menu_claim(claim)) {
+                            break;
+                        }
                         // Display "Homing..." message
                         config->_oled->popup_msg("Homing...", 0);
                         
@@ -2615,6 +2913,10 @@ static void protocol_do_enter() {
                 
                 // Wifi commands
                 } else if (strcmp(config->_oled->_menu->get_selected()->display_name, kWifiOnLabel) == 0) {
+                    std::optional<JobRec::SlotClaim> claim;
+                    if (!menu_claim(claim)) {
+                        break;
+                    }
                     // Only reachable when config->_wifiMode == -1 (user control)
                     // Persist the restored mode and reboot. In-session
                     // wifi_config.begin() exercises the bring-up leak path
@@ -2656,6 +2958,10 @@ static void protocol_do_enter() {
                         while (1) {}
                     });
                 } else if (strcmp(config->_oled->_menu->get_selected()->display_name, kWifiOffLabel) == 0) {
+                    std::optional<JobRec::SlotClaim> claim;
+                    if (!menu_claim(claim)) {
+                        break;
+                    }
                     // Save current mode for restore-on-toggle, if different
                     {
                         int8_t activeMode = (config->_wifiMode >= 0) ? config->_wifiMode : WebUI::wifi_mode->get();
@@ -2699,6 +3005,10 @@ static void protocol_do_enter() {
                         }
                     });
                 } else if (strcmp(config->_oled->_menu->get_selected()->display_name, kWifiRebootLabel) == 0) {
+                    std::optional<JobRec::SlotClaim> claim;
+                    if (!menu_claim(claim)) {
+                        break;
+                    }
                     // Suspend the polling task and flush synchronously
                     // (see comment in the kWifiOnLabel branch above).
                     with_poller_suspended([] {
@@ -2720,6 +3030,10 @@ static void protocol_do_enter() {
                 // point it visibly jumps to the top of the list.
                 } else if (strcmp(config->_oled->_menu->get_selected()->display_name,
                                   "\xE2\x9C\x93" " Completed files: ON") == 0) {
+                    std::optional<JobRec::SlotClaim> claim;
+                    if (!menu_claim(claim)) {
+                        break;
+                    }
                     completion_marking->setStringValue((char*)"OFF");
                     ListNodeType* sel = config->_oled->_menu->get_selected();
                     free(sel->display_name);
@@ -2727,6 +3041,10 @@ static void protocol_do_enter() {
                     config->_oled->refresh_display(true);  // menu-only redraw
                 } else if (strcmp(config->_oled->_menu->get_selected()->display_name,
                                   "\xE2\x9C\x93" " Completed files: OFF") == 0) {
+                    std::optional<JobRec::SlotClaim> claim;
+                    if (!menu_claim(claim)) {
+                        break;
+                    }
                     completion_marking->setStringValue((char*)"ON");
                     ListNodeType* sel = config->_oled->_menu->get_selected();
                     free(sel->display_name);
@@ -2735,6 +3053,10 @@ static void protocol_do_enter() {
                 // : app control toggle. Same in-place relabel as the
                 // completed-files toggle above.
                 } else if (strcmp(config->_oled->_menu->get_selected()->display_name, kAppControlOnLabel) == 0) {
+                    std::optional<JobRec::SlotClaim> claim;
+                    if (!menu_claim(claim)) {
+                        break;
+                    }
                     api_v2_enable->setStringValue((char*)"ON");
                     ListNodeType* sel = config->_oled->_menu->get_selected();
                     // Replace the label only once the new one exists: a null
@@ -2745,6 +3067,10 @@ static void protocol_do_enter() {
                     }
                     config->_oled->refresh_display(true);  // menu-only redraw
                 } else if (strcmp(config->_oled->_menu->get_selected()->display_name, kAppControlOffLabel) == 0) {
+                    std::optional<JobRec::SlotClaim> claim;
+                    if (!menu_claim(claim)) {
+                        break;
+                    }
                     api_v2_enable->setStringValue((char*)"OFF");
                     ListNodeType* sel = config->_oled->_menu->get_selected();
                     if (char* label = strdup(kAppControlOnLabel)) {
@@ -2753,6 +3079,10 @@ static void protocol_do_enter() {
                     }
                     config->_oled->refresh_display(true);  // menu-only redraw
                 } else if (config->_oled->_menu->selected_screensaver_index() >= 0) {
+                    std::optional<JobRec::SlotClaim> claim;
+                    if (!menu_claim(claim)) {
+                        break;
+                    }
                     config->_oled->_menu->set_screensaver_timeout_index(config->_oled->_menu->selected_screensaver_index());
                 // : Next File Ordering submenu taps. Each option
                 // appears under one of two display_name labels (chosen
@@ -2764,15 +3094,31 @@ static void protocol_do_enter() {
                 // fails to fire.
                 } else if (strcmp(config->_oled->_menu->get_selected()->display_name, "   Oldest") == 0
                         || strcmp(config->_oled->_menu->get_selected()->display_name, "\xE2\x9C\x93 Oldest") == 0) {
+                    std::optional<JobRec::SlotClaim> claim;
+                    if (!menu_claim(claim)) {
+                        break;
+                    }
                     config->_oled->_menu->set_next_file_ordering_index(0);
                 } else if (strcmp(config->_oled->_menu->get_selected()->display_name, "   Newest") == 0
                         || strcmp(config->_oled->_menu->get_selected()->display_name, "\xE2\x9C\x93 Newest") == 0) {
+                    std::optional<JobRec::SlotClaim> claim;
+                    if (!menu_claim(claim)) {
+                        break;
+                    }
                     config->_oled->_menu->set_next_file_ordering_index(1);
                 } else if (strcmp(config->_oled->_menu->get_selected()->display_name, "   A \xE2\x86\x92 Z") == 0
                         || strcmp(config->_oled->_menu->get_selected()->display_name, "\xE2\x9C\x93 A \xE2\x86\x92 Z") == 0) {
+                    std::optional<JobRec::SlotClaim> claim;
+                    if (!menu_claim(claim)) {
+                        break;
+                    }
                     config->_oled->_menu->set_next_file_ordering_index(2);
                 } else if (strcmp(config->_oled->_menu->get_selected()->display_name, "   Z \xE2\x86\x92 A") == 0
                         || strcmp(config->_oled->_menu->get_selected()->display_name, "\xE2\x9C\x93 Z \xE2\x86\x92 A") == 0) {
+                    std::optional<JobRec::SlotClaim> claim;
+                    if (!menu_claim(claim)) {
+                        break;
+                    }
                     config->_oled->_menu->set_next_file_ordering_index(3);
                 // temp testing
                 } else if (strcmp(config->_oled->_menu->get_selected()->display_name, "TEST") == 0) {
@@ -2801,34 +3147,20 @@ static void protocol_do_enter() {
                     config->_oled->popup_msg("Blah blahdee bla blah foobar quxbaazloremipsumdolorsitamat.", 0);
 
                 } else if (strcmp(config->_oled->_menu->get_selected()->display_name, "Run Latest") == 0) {
-                    // run most recent (mod date or just uploaded) gcode file; auto-homes if unhomed
-                    // : strip the completion prefix on re-run if present.
+                    // run most recent (mod date or just uploaded) gcode file; auto-homes if unhomed.
+                    // : the start strips the completion prefix on re-run if present.
                     // Copy the std::string locally — get_recent_file_path() returns by value.
                     {
+                        // Spec 2.7 step 1: the start's prep claim, before step 2.
+                        JobRec::SlotClaim claim(JobRec::instance(), JobRec::SlotWho::of(JobRec::SlotOwner::Menu),
+                                                JobRec::SlotLabel::Prep);
+                        if (!claim.held()) {
+                            config->_oled->popup_msg("Machine busy", 3000);
+                            return;
+                        }
                         std::string source_path = config->_oled->_menu->get_recent_file_path();
                         log_info("Passing path to InputFile from Run Latest: " << source_path);
-                        std::string stripped_storage;
-                        const char* path_to_open = CompletionMark::resolve_with_strip(
-                            source_path.c_str(), stripped_storage);
-                        if (path_to_open == nullptr) {
-                            // Unmark-at-start failed; abort rather than plot under a
-                            // ✓ name.
-                            log_error("CompletionMark: cannot prepare file to run: " << source_path);
-                            config->_oled->popup_msg("Cannot prepare\nfile to run", 3000);
-                        } else {
-                            JobRec::Admission a;
-                            if (!admit_menu_launch(path_to_open, a)) {
-                                // Refused (busy, an upload): the busy
-                                // popup is up and nothing opens or homes. Put back the
-                                // completion mark resolve_with_strip removed, as legacy
-                                // runFile does .
-                                CompletionMark::restore_after_refused_start(stripped_storage);
-                            } else {
-                                // Homing first if needed (completed-file set by
-                                // protocol_run_pending_file_after_homing), else open now.
-                                execute_menu_launch(path_to_open, a, MenuRunNote::CompletedFromRecent);
-                            }
-                        }
+                        start_menu_file(source_path.c_str(), claim);
                     }
 
                 } else if (strcmp(config->_oled->_menu->get_selected()->display_name, "Run Again") == 0) {
@@ -2837,13 +3169,31 @@ static void protocol_do_enter() {
                         config->_oled->popup_msg("Previously run file not found");
                         log_info("Run Again file path was empty");
                     } else {
-                        // launch_sd_file() auto-homes first if unhomed.
+                        // Spec 2.7 step 1: the start's prep claim, before step 2.
+                        JobRec::SlotClaim claim(JobRec::instance(), JobRec::SlotWho::of(JobRec::SlotOwner::Menu),
+                                                JobRec::SlotLabel::Prep);
+                        if (!claim.held()) {
+                            config->_oled->popup_msg("Machine busy", 3000);
+                            return;
+                        }
+                        // The protocol loop homes first if unhomed (spec 2.7 step 4). The remembered
+                        // path is canonical ("/sd/..."), started as is (codex-verify #3).
                         std::string source_path = config->_oled->_menu->get_completed_file_path();
-                        launch_sd_file(source_path.c_str());
+                        start_menu_file(source_path.c_str(), claim, JobRec::kNoMediaGen, StartFw::MenuPath::Canonical);
                     }
 
                 } else if (strcmp(config->_oled->_menu->get_selected()->display_name,
                                   "Run Next (HOLD to skip)") == 0) {
+                    // Ruling 4: a blind period the poller has not yet ended (a scan after an RSS
+                    // download, a rename or a card edge) is waited out first, up to 500 ms in 10 ms
+                    // polls; still blind after that, blind0 refuses the skip and the start below.
+                    // Block-polling is safe here: the machine is idle on the postrun screen.
+                    MediaGen::waitUntilSighted([] { delay_ms(10); }, 50);
+                    // Ruling 12, K3: the card the next file is chosen on, read before it is chosen
+                    // (compute_postrun_state reads the menu's table). A swap between choosing and
+                    // the hold-skip's rename skips the rename.
+                    const uint32_t gen0   = MediaGen::current();
+                    const bool     blind0 = MediaGen::blind();
                     Menu::PostrunState st = config->_oled->_menu->compute_postrun_state();
                     if (!st.show_run_next || st.next_path.empty()) {
                         log_info("Run Next: no next file");
@@ -2857,35 +3207,85 @@ static void protocol_do_enter() {
                         bool is_hold = (millis() >= threshold);
 
                         if (is_hold) {
-                            // HOLD: skip the upcoming file by marking it completed without
-                            // plotting it. Show a brief toast naming the skipped file, then
-                            // let the cooperative popup auto-clear restore the postrun screen.
+                            std::optional<JobRec::SlotClaim> claim;
+                            if (!menu_claim(claim)) {
+                                return;
+                            }
+                            // HOLD: skip the upcoming file by marking it skipped (✗, spec 9.1)
+                            // without plotting it, through the one guarded mark rename
+                            // (StartFw::mark): under the media lock and only on the card it was
+                            // chosen on (gen0, spec 9.6); a blind choice refuses it. Never a
+                            // clobber (ruling 2, Overwrite::Never): an existing ✗ copy refuses the
+                            // skip. Run Next offers only unmarked files. The menu sync runs after
+                            // the lock, inside the mark. Then a brief toast naming the skipped
+                            // file, and the cooperative popup auto-clear restores the postrun
+                            // screen.
                             std::string skip_path = st.next_path;
                             std::string skip_name = st.next_name;
-                            CompletionMark::mark_completed(skip_path.c_str());
-                            std::string toast = "Skipping (marking \xE2\x9C\x93):\n" + skip_name;
-                            // Full-screen wipe (preserve_header=false) so the postrun top
-                            // line ("Run Next (HOLD to skip)") doesn't linger above the
-                            // centered toast. 3s so the skipped filename is readable.
-                            config->_oled->popup_msg(toast, 3000, /*preserve_header=*/false);
-                            // If skipping exhausted all remaining next files, drop the
-                            // "Run Next" entry so the screen returns to the two-icon layout.
-                            if (!config->_oled->_menu->compute_postrun_state().show_run_next) {
-                                config->_oled->_menu->rebuild_postrun_menu();
+                            // The one protocol-task scratch, never a local on its stack. The path is
+                            // card-relative (SDFileTable::launchPath): qualified with the literal
+                            // "/sd" mount, never through canonicalPath (codex-verify #3).
+                            StartPrep::Work& s_skip = StartFw::loopWork();
+                            const bool       canon =
+                                StartPrep::cardPath(skip_path.c_str(), s_skip.spec.path, sizeof s_skip.spec.path);
+                            s_skip.spec.fs        = JobRec::LaunchFs::Sd;
+                            s_skip.spec.removed   = MarkKind::None;
+                            s_skip.spec.media_gen = gen0;
+                            StartPrep::MarkStep step = StartPrep::MarkStep::CardChanged;
+                            if (!blind0 && canon) {
+                                step = StartFw::mark(s_skip, MarkKind::Skipped);
+                            }
+                            if (step == StartPrep::MarkStep::Renamed) {
+                                std::string toast = "Skipping (marking \xE2\x9C\x97):\n" + skip_name;
+                                // Full-screen wipe (preserve_header=false) so the postrun top
+                                // line ("Run Next (HOLD to skip)") doesn't linger above the
+                                // centered toast. 3s so the skipped filename is readable.
+                                config->_oled->popup_msg(toast, 3000, /*preserve_header=*/false);
+                                // If skipping exhausted all remaining next files, drop the
+                                // "Run Next" entry so the screen returns to the two-icon layout.
+                                if (!config->_oled->_menu->compute_postrun_state().show_run_next) {
+                                    config->_oled->_menu->rebuild_postrun_menu();
+                                }
+                            } else {
+                                // Not skipped (the card changed, a blind period, an existing
+                                // skipped copy, a failed rename, a path that does not fit):
+                                // Run Next does not advance.
+                                log_warn("Run Next: could not skip " << skip_path);
+                                if (!blind0 && canon) {
+                                    // A mark was attempted: log why it did not happen.
+                                    StartFw::logMarkStep(s_skip.spec, s_skip.other, step);
+                                }
+                                // An existing skipped copy (Exists) is named as such.
+                                const char* why = step == StartPrep::MarkStep::Exists ? "Already skipped:\n" : "Could not skip:\n";
+                                config->_oled->popup_msg(why + skip_name, 3000, false);
                             }
                         } else {
-                            // Short press: mark the just-run file done, then launch next.
-                            // launch_sd_file() auto-homes first if unhomed.
-                            std::string j = config->_oled->_menu->get_completed_file_path();
-                            if (!j.empty()) {
-                                CompletionMark::mark_completed(j.c_str());  // idempotent
+                            // Short press: launch the next file under the start's prep claim
+                            // (spec 2.7 step 1). It marks nothing (ruling 11). The protocol loop
+                            // homes first if unhomed. Final review F3: only on the card the next
+                            // file was chosen on (gen0; a swap during the press refuses busy), and
+                            // never a choice made while card detection was blind.
+                            if (blind0) {
+                                log_info("Run Next: card changing; not started");
+                                config->_oled->popup_msg("Machine busy", 3000);
+                                return;
+                            }
+                            JobRec::SlotClaim claim(JobRec::instance(), JobRec::SlotWho::of(JobRec::SlotOwner::Menu),
+                                                    JobRec::SlotLabel::Prep);
+                            if (!claim.held()) {
+                                config->_oled->popup_msg("Machine busy", 3000);
+                                return;
                             }
                             std::string next_path = st.next_path;  // copy before launch
-                            launch_sd_file(next_path.c_str());
+                            start_menu_file(next_path.c_str(), claim, gen0);
                         }
                     }
 
                 } else if (strcmp(config->_oled->_menu->get_selected()->display_name, "Z Calibration Position") == 0) {
+                    std::optional<JobRec::SlotClaim> claim;
+                    if (!menu_claim(claim)) {
+                        break;
+                    }
                     // RC servo Z calibration for EggBot and WaterColorBot
                     // Note: This executes in State::Idle, so motion is already complete
                     if (rcServoZCal) {
@@ -2947,6 +3347,10 @@ static void protocol_do_enter() {
                 // Download file command if RSS menu
                 } else if (config->_oled->_menu->is_rss_menu()) {
 #ifdef ENABLE_WIFI
+                    std::optional<JobRec::SlotClaim> claim;
+                    if (!menu_claim(claim)) {
+                        break;
+                    }
                     WebUI::rssReader.download_file(config->_oled->_menu->get_selected()->path, config->_oled->_menu->get_selected()->display_name);
 #endif
                 // Catches remaining selections, including the main-menu "Browse Files" entry.
@@ -3068,6 +3472,10 @@ static bool onProtocolTask() {
     return protocolTask == nullptr || xTaskGetCurrentTaskHandle() == protocolTask;
 }
 
+bool protocol_on_protocol_task() {
+    return onProtocolTask();
+}
+
 // The machine side of a dequeued API control (spec 5.3). The record side
 // (apiCancel, apiPauseRequested before the hold) already ran inside
 // runQueuedControl, against the record as it is now; anything no longer
@@ -3079,7 +3487,8 @@ static void protocol_api_control_effect(ApiV2Rules::ControlEffect e) {
     using ApiV2Rules::ControlEffect;
     switch (e) {
         case ControlEffect::ClearPendingRun:
-            protocol_clear_pending_file();  // J15a ended an Accepted record, as protocol_on_homing_failed does
+            // Nothing to do here: apiCancel's J15a ended the Accepted record and dropped its launch
+            // in the same critical section (ruling 13), so the protocol loop opens nothing for it.
             break;
         case ControlEffect::Reset:
             // The realtime Ctrl-X path (resetEvent runs mc_reset), the one H1
@@ -3097,7 +3506,12 @@ static void protocol_api_control_effect(ApiV2Rules::ControlEffect e) {
             protocol_do_feedhold(reinterpret_cast<void*>(static_cast<intptr_t>(false)));
             break;
         case ControlEffect::CycleStart:
-            protocol_do_cycle_start();  // as the realtime cycle start; J14 follows
+            // As the realtime cycle start (J14 follows), but only when it resumes now. A resume
+            // that would be deferred (parking retract, spindle-stop override) is dropped: the
+            // deferred start would run later, after an operator could have joined the hold.
+            if (!protocol_api_cycle_start()) {
+                log_info("API resume dropped: the hold is still parking or restoring");
+            }
             break;
         case ControlEffect::None:
             break;
@@ -3152,6 +3566,10 @@ void protocol_handle_events() {
     // Off this task nothing is drained: the pump there only defers.
     if (JobRec::instance().hasDeferredControls() && onProtocolTask()) {
         ApiV2Rules::drainDeferredControls(JobRec::instance(), protocol_api_control_effect);
+    }
+    // F5: a macro trigger a pump on another task deferred runs here, on this task only.
+    if (onProtocolTask()) {
+        run_deferred_macros();
     }
     EventItem item;
     while (xQueueReceive(event_queue, &item, 0)) {

@@ -2,6 +2,7 @@
 // Use of this source code is governed by a GPLv3 license that can be found in the LICENSE file.
 
 #include "RuntimeSetting.h"
+#include "StringLock.h"
 
 #include "../Report.h"
 #include "../Protocol.h"  // send_line()
@@ -115,7 +116,13 @@ namespace Configuration {
             if (newValue_ == nullptr) {
                 log_to(out_, "", setting_prefix() << value);
             } else {
-                value = newValue_;
+                // Allocated before the lock, swapped in under it, and the old value freed after it:
+                // another task may be copying this string for info (StringLock.h).
+                std::string fresh(newValue_);
+                {
+                    std::lock_guard<std::mutex> lock(stringLock());
+                    value.swap(fresh);
+                }
             }
         }
     }

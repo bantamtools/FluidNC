@@ -4,7 +4,6 @@
 #include "InputFile.h"
 #include "LineAssembly.h"
 
-#include "CompletionMark.h"
 #include "FileEndOutcome.h"
 #include "JobRecord.h"  // d3 hooks J7-J11, J16-J18; J3 is JobLaunch::execute's
 #include "JobLaunch.h"  // mayEmit: the PD11 gate on every JobRec call here
@@ -14,7 +13,6 @@
 #include "GCode.h"  // For gc_clear_m0_comment()
 
 #include <string>    // std::string
-#include <utility>   // std::move, used in the Error::Eof block below
 
 InputFile::InputFile(const char* defaultFs, const char* path, WebUI::AuthenticationLevel auth_level, Channel& out) :
     InputFile(defaultFs, path, auth_level, out, JobRec::Admission {}) {
@@ -53,7 +51,7 @@ void InputFile::startJob() {
     // Clear comments when opening new file
     if (config && config->_oled) {
         // Latch the plot/progress-screen gate deterministically here, at the single common open
-        // point for every launch path (auto-home post-homing open, OLED-menu launch_sd_file,
+        // point for every launch path (auto-home post-homing open, OLED-menu start_menu_file,
         // $-command/WebUI runFile). _file_job_running was previously set ONLY by the OLED parsing
         // the DROPPABLE "Run file opened" broadcast above; if that line was dropped at the bounded
         // message queue, the OLED stayed on the prior screen for the whole job. Setting it directly
@@ -123,7 +121,18 @@ Channel* InputFile::pollLine(char* line) {
     if (!_readyNext || !line) {
         return nullptr;
     }
-    switch (auto err = readLine(line, Channel::maxLine)) {
+    const Error err = readLine(line, Channel::maxLine);
+    // Ruling 4: plotting began on the first line handed out, or at a clean end of the file (an
+    // empty file hands out none, and is marked by its own end), so nothing is put back at release.
+    // Final review F4: a first read that ends mid-line runs nothing and writes no mark, so it
+    // notes nothing and the removed mark is put back at release.
+    if (!_beganNoted && plotting_began_at(err == Error::Ok, err == Error::Eof, _ended_midline)) {
+        _beganNoted = true;
+        if (JobLaunch::mayEmit(_job)) {
+            JobRec::instance().notePlottingBegan(_job);
+        }
+    }
+    switch (err) {
         case Error::Ok: {
             std::ostringstream s;
             s << "SD:" << std::fixed << std::setprecision(2) << percent_complete() << "," << pathCStr();
@@ -168,27 +177,12 @@ Channel* InputFile::pollLine(char* line) {
 #endif
             }
 
-            // Completion-mark only the success paths. final_path tracks the
-            // on-disk name so set_completed_file reflects any rename the mark
-            // performs; consumers ("Run Again", end-of-plot display) open it.
-            std::string final_path = path();
-            if (outcome.mark_completed && CompletionMark::completion_marking_enabled()) {
-                Error me = CompletionMark::mark_completed(final_path.c_str());
-                if (me == Error::Ok) {
-                    std::string marked = CompletionMark::compute_marked_path(final_path.c_str());
-                    if (!marked.empty()) {
-                        final_path = std::move(marked);
-                    }
-                } else {
-                    // Rename failed; disk still unmarked; final_path stays the
-                    // unmarked name so stored matches disk.
-                    log_warn("CompletionMark: failed to mark " << final_path
-                             << " (Error " << static_cast<int>(me) << ")");
-                }
-            }
-
+            // Spec 9.5: no mark here. The end of the file is latched on the job's record, which
+            // stays running while the machine runs out the final moves; the protocol loop
+            // finishes the job (and marks it) once the motion has drained. The success line,
+            // the notifications, the SD status field and the post-run flags stay here (ruling 7).
             if (config->_oled) {
-                config->_oled->_menu->set_completed_file(final_path.c_str());
+                config->_oled->_menu->set_completed_file(pathCStr());
                 config->_oled->_menu->set_last_file_succeeded(outcome.job_succeeded);
                 config->_oled->_menu->set_last_file_error(outcome.had_error);
                 if (outcome.message) {

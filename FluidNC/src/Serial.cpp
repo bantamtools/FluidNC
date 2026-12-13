@@ -58,6 +58,7 @@
 #include "System.h"
 #include "Protocol.h"  // *Event
 #include "InputFile.h"
+#include "JobRecord.h"  // slotChannelRetired: a killed channel's claim is done
 #include "GCode.h"  //  reemit_pause_instruction()
 #include "WebUI/InputBuffer.h"  // XXX could this be a StringStream ?
 #include "Main.h"               // display()
@@ -119,6 +120,11 @@ void execute_realtime_command(Cmd command, Channel& channel) {
             break;
         case Cmd::FeedHold:
             config->_control->lock_enter();
+            // Ruling 12: latched here too, before the send. A full event queue drops the event,
+            // and with it protocol_do_feedhold's own latch; the operator's '!' must still keep an
+            // API hold from being resumed over the network. A latch whose event is dropped only
+            // makes the next hold not API-resumable until the job resumes (J14). Task context.
+            JobRec::instance().onOperatorHoldRequested();
             protocol_send_event(&feedHoldEvent, true);  // Sync before before feedholding
             break;
         case Cmd::SafetyDoor:
@@ -422,6 +428,8 @@ Channel* AllChannels::pollLine(char* line) {
         deregistration(deadChannel);
         if (_broadcastDepth.load(std::memory_order_acquire) == 0 && deadChannel->pendingOut() == 0 &&
             deadChannel != activeChannel.load()) {  // ( SF-3) not the channel core-1 is dispatching
+            // A claim the channel still owns can never be done by its next line (spec 2.3).
+            JobRec::instance().slotChannelRetired(deadChannel, deadChannel->slotGen());
             delete deadChannel;
             return true;
         }

@@ -13,6 +13,9 @@
 #ifdef ENABLE_WIFI
 
 #    include <cstdint>
+#    include <string>
+
+#    include "../ApiV2Rules.h"  // InfoFields, kInfoFieldCopy (InfoScratch's bounded copies)
 
 class WebServer;
 
@@ -39,8 +42,8 @@ namespace WebUI {
         static void noteSdMutation(const char* a, const char* b, bool recursive);
 
         // mDNS TXT keys on the _http._tcp service (spec 4.4). STA only; call
-        // after MDNS.addService and after HashFS::hash_all(), because `model`
-        // needs the config hash.
+        // after MDNS.addService and after the boot's HashFS::hash_all() (Main.cpp),
+        // because `model` needs the config hash.
         static void addTxt();
         // Re-sets the pairing keys (auth, kid, mode) after a pairing change
         // that needs no restart (first pairing, $Pair/AllowOpen). wifi_task only.
@@ -58,6 +61,27 @@ namespace WebUI {
         // the core dropped the request without UPLOAD_FILE_ABORTED and without
         // calling handleFiles ( F4); Web_Server then abandons it.
         static bool uploadStarted();
+
+        // The strings InfoFields points into, owned by the caller (the HTTP request, or UsbInfo's static).
+        // The config strings are bounded copies taken under Configuration::stringLock (fix wave C3).
+        struct InfoScratch {
+            char        dev[17];
+            char        sha[65];
+            std::string boot;
+            std::string kid;
+            char        name[ApiV2Rules::kInfoFieldCopy];
+            char        board[ApiV2Rules::kInfoFieldCopy];
+            char        meta[ApiV2Rules::kInfoFieldCopy];
+            char        profile[ApiV2Rules::kInfoFieldCopy];
+        };
+        // Every InfoFields member GET /api/v2/info reports, read now: fw, git, model, dev, boot_id,
+        // enforcing, kid, pair_open, code_flow, the config strings and hash, comments_vocab, ws_port,
+        // completion_marking, api_enabled, and verbose_errors. NOT sd_free_bytes (it reads the card;
+        // each caller decides, PR 8 ruling 7), history or show_identity. Any task: HashFS is read under
+        // its lock. Never touches the card.
+        static void fillInfo(ApiV2Rules::InfoFields& f, InfoScratch& s);
+        // The card's free space now (stdfs::space), or 0 if it cannot be read.
+        static uint64_t cardFreeBytes();
 
     private:
         static void handleInfo();

@@ -22,3 +22,7 @@ FileEndOutcome evaluate_file_end(bool saw_program_end, bool ended_midline) {
                            /*had_error=*/false,
                            "File ended without end marker" };
 }
+
+bool plotting_began_at(bool got_line, bool eof, bool ended_midline) {
+    return got_line || (eof && !ended_midline);
+}

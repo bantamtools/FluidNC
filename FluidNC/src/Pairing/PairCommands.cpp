@@ -15,6 +15,7 @@
 #    include "PairingService.h"
 #    include "SecureRandom.h"
 #    include "../Channel.h"
+#    include "../JobRecord.h"
 #    include "../Logging.h"
 #    include "../Machine/MachineConfig.h"
 #    include "../Settings.h"
@@ -62,7 +63,7 @@ namespace {
         }
     }
 
-    Error pairAdd(const char* value, WebUI::AuthenticationLevel, Channel& out) {
+    Error pairAdd(const char* value, WebUI::AuthenticationLevel, Channel& out, const JobRec::SlotClaim& claim) {
         std::string name, installId;
         // Checked before any secret is drawn or anything is written. An
         // empty kid means no usable device key: the record could never be
@@ -109,7 +110,7 @@ namespace {
         put(kid.data(), kid.size());
         put("]", 1);
 
-        Tx t = service().add(r);  // add takes its own copy of the record
+        Tx t = service().add(r, claim);  // add takes its own copy of the record
         mbedtls_platform_zeroize(r.key.data(), r.key.size());
         mbedtls_platform_zeroize(id, sizeof id);
         Error e = txError(t, out);
@@ -131,7 +132,9 @@ namespace {
     // line holding it go to the requesting channel only, never a log call, and
     // are zeroised on every path.
     Error pairInvite(const char*, WebUI::AuthenticationLevel, Channel& out) {
-        if (!service().writeAllowedNow()) {
+        // A line read from a job's own file runs without a claim of its own: refuse while a job
+        // owns the slot.
+        if (!service().writeAllowedNow() || JobRec::instance().slotInfo().owner == JobRec::SlotOwner::Job) {
             log_error_to(out, "Pairing changes are only allowed while the machine is idle.");
             return Error::IdleError;
         }
@@ -194,28 +197,29 @@ namespace {
         return Error::Ok;
     }
 
-    Error pairForget(const char* value, WebUI::AuthenticationLevel, Channel& out) {
+    Error pairForget(const char* value, WebUI::AuthenticationLevel, Channel& out, const JobRec::SlotClaim& claim) {
         std::string id = value ? value : "";
         if (!validClientId(id)) {
             log_error_to(out, "Usage: $Pair/Forget=<client_id> (16 lowercase hex characters)");
             return Error::InvalidValue;
         }
-        return txError(service().forget(id), out);
+        return txError(service().forget(id, claim), out);
     }
 
-    Error pairForgetAll(const char*, WebUI::AuthenticationLevel, Channel& out) {
-        return txError(service().forgetAll(), out);
+    Error pairForgetAll(const char*, WebUI::AuthenticationLevel, Channel& out, const JobRec::SlotClaim& claim) {
+        return txError(service().forgetAll(claim), out);
     }
 
-    Error pairAllowOpen(const char*, WebUI::AuthenticationLevel, Channel& out) {
-        return txError(service().allowOpen(), out);
+    Error pairAllowOpen(const char*, WebUI::AuthenticationLevel, Channel& out, const JobRec::SlotClaim& claim) {
+        return txError(service().allowOpen(claim), out);
     }
 
 }  // namespace
 
 void registerCommands() {
-    // anyState for the reads. The writes do not gate on state here: the
-    // Service refuses them itself while a job runs (Tx::Refused).
+    // anyState for the reads. The writes do not gate on state here: they run
+    // under the dispatch claim, and the Service refuses them itself while a job
+    // runs (Tx::Refused).
     (new UserCommand(nullptr, "Pair/Add", pairAdd, anyState))->setLocalOnly();
     (new UserCommand(nullptr, "Pair/List", pairList, anyState))->setLocalOnly();
     (new UserCommand(nullptr, "Pair/Forget", pairForget, anyState))->setLocalOnly();

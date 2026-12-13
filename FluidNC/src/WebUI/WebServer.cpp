@@ -1,6 +1,7 @@
 // Copyright (c) 2014 Luc Lebosse. All rights reserved.
 // Use of this source code is governed by a GPLv3 license that can be found in the LICENSE file.
 
+#include "src/LineIngress.h"
 #include "../Machine/MachineConfig.h"
 #include "../Config.h"
 #include "../Serial.h"    // is_realtime_command()
@@ -48,10 +49,11 @@
 #    include "src/WebUI/JSONEncoder.h"
 
 #    include "src/HashFS.h"
-#    include "src/UploadRefusalRules.h"  // backgroundWriteAllowed, uploadStep
+#    include "src/UploadRefusalRules.h"  // uploadStep
 #    include "UploadCleanupRules.h"    //  F4/F5: abandoned and out-of-memory upload cleanup
 #    include "src/UploadMemoryRules.h"  //  R3.6: refuse an upload at its start when memory is short
-#    include "src/JobRecord.h"        // hasNonTerminal, UploadReservation
+#    include "src/JobRecord.h"        // SlotClaim: uploads, /files actions and /login claim the slot
+#    include "src/MediaLock.h"        // an SD upload's removal and commit (spec 9.6)
 #    include "src/MediaGen.h"         // spec 8.1: a failed upload's cleanup is gated on the media generation
 #    include "src/ApiV2Rules.h"       // cleanupMayDelete
 #    include "src/System.h"           // sys
@@ -63,6 +65,7 @@
 #    include "src/Pairing/RevokeRules.h"     // pageidOf
 #    include "src/Pairing/UploadContract.h"  // the v1 upload contract's pure decisions
 #    include "src/SHA256Hex.h"               // Sha256Ctx: the received bytes' digest
+#    include <cstdio>  // ::remove: an upload's removal allocates nothing (spec 2.8)
 #    include <list>
 #    include <optional>
 #    include <esp_heap_caps.h>  // heap_caps_get_largest_free_block ( R3.6)
@@ -106,22 +109,15 @@ namespace WebUI {
     // Previous inactive-time value while the guard is raised; 0 means "not raised".
     static uint16_t s_saved_inactive_s = 0;
 
-    // A LocalFS write (upload, delete, deletedir, createdir, rename) writes
-    // SoC flash. It is refused while a job runs
-    // (UploadRefusalRules::backgroundWriteAllowed). SD uploads are refused
-    // under the same rule (owner decision 2026-10-02: no upload while a job
-    // runs; UploadRefusalRules::uploadStep), with the same 409.
+    // An upload and a /files action (delete, deletedir, createdir, rename),
+    // SD or LocalFS, claim the operation slot first (spec 2.8): refused with
+    // this 409 while anything else holds it (a job, motion, a menu action,
+    // another request). An upload is also refused outside Idle
+    // (UploadRefusalRules::uploadStep; owner decision 2026-10-02).
     static const char kFlashBusy[] = "Busy: a job is running or motion is active";
 
     // The upload in progress goes to LocalFS (set at UPLOAD_FILE_START).
     static bool s_upload_localfs = false;
-    // A LocalFS upload file an out-of-memory drop or an abandoned request left
-    // open ( F5; UploadCleanupRules.h). Closing and removing it writes
-    // flash, so it waits, still open, until background writes are allowed (no job
-    // running): Web_Server::removeParkedUpload,
-    // tried after every handleClient() call and before a LocalFS upload opens
-    // its file. At most one: a LocalFS upload removes it before it opens one.
-    static FileStream* s_parkedUpload = nullptr;
     // The last upload (SD or LocalFS) failed because it was refused as
     // busy: its final reply is 409 "Busy" rather than a generic failure.
     static bool s_upload_busy = false;
@@ -207,45 +203,29 @@ namespace WebUI {
         return s_upload_busy || s_upload_low_memory || s_upload_contract_refused || s_upload_digest_mismatch || s_upload_end_failed;
     }
 
-    static bool isLocalFs(const char* fs) { return fs != nullptr && strcmp(fs, localfsName) == 0; }
-
     // Where an upload's file really goes: by its resolved path, not by the
     // endpoint, so a /files (LocalFS) upload named "/sd/x.nc" counts as an SD
-    // upload, takes the reservation (spec 5.6, PD10) and is cleaned up as an
-    // SD file. canonicalPath neither mounts nor touches the card.
+    // upload and is cleaned up as an SD file (under the media lock, spec 9.6).
+    // canonicalPath neither mounts nor touches the card.
     static bool resolvesToSd(const char* filename, const char* fs) {
         return FileStreamRules::isSdPath(canonicalPath(filename, fs).c_str());
     }
 
-    static bool flashWriteAllowedNow() {
-        return UploadRefusalRules::backgroundWriteAllowed(sys.state, JobRec::instance().hasNonTerminal());
-    }
+    // The upload's slot claim (spec 2.8), v1 and v2, SD and LocalFS: one
+    // HTTP request at a time, on the server task. Taken at UPLOAD_FILE_START
+    // (claimUpload), before the state check and the open; while it is held no
+    // job, motion, menu action or other request runs. The upload's own WRITE
+    // and END are never checked against the slot (spec 2.2 rule 7). Set done
+    // only when the request is over (finishUploadRequest): by the sweep after
+    // every handleClient(), and by dropRequest, Web_Server::end and ApiV2's
+    // resetUpload. An END, failed or not, keeps it, so a later file part of
+    // the same request and its handler find it held. The protocol loop then
+    // frees the slot.
+    static std::optional<JobRec::SlotClaim> s_uploadClaim;
 
-    static UploadRefusalRules::UploadStep uploadStepNow() {
-        return UploadRefusalRules::uploadStep(sys.state, JobRec::instance().hasNonTerminal());
-    }
-
-    // The v1 SD upload's reservation of the card (spec 5.6, plan PD10; a
-    // LocalFS upload takes none and keeps the PD1 refusal). Taken at
-    // UPLOAD_FILE_START before the file is opened; while it is held no job is
-    // admitted. Released only once the file is closed and its cleanup ran:
-    // at the end of uploadEnd(), uploadStop() and a failed uploadCheck(),
-    // and as a backstop by recoverFromOutOfMemory() and sweepAfterRequest(),
-    // after their own cleanup. An unreleased reservation would refuse every
-    // job start until reboot, so every exit releases it. The v2 upload holds
-    // its own (ApiV2.cpp); the two never run at once (one server task).
-    static std::optional<JobRec::UploadReservation> s_v1_upload_reservation;
-
-    // True when the card is now reserved for this upload.
-    static bool reserveV1Upload() {
-        s_v1_upload_reservation.reset();
-        s_v1_upload_reservation.emplace(JobRec::instance());
-        if (!s_v1_upload_reservation->held()) {
-            s_v1_upload_reservation.reset();
-            return false;
-        }
-        return true;
-    }
+    // The open upload file (UploadCleanupRules.h): path, SD or not, and the
+    // media generation, recorded at the open so the end allocates nothing.
+    static UploadCleanup::OpenRecord s_uploadOpen {};
 
     // The upload's write-open reservation (spec 8.3, Task 30; FsMutate.h), for
     // v1 and v2 alike: both open through uploadStartOrThrow. Taken just before
@@ -259,11 +239,12 @@ namespace WebUI {
     //   handleFiles has inserted the new cache entry, then committed (released
     //   without invalidating its own path, endUploadScope(true)). So no foreign
     //   write can replace the file between its close and its cache proof.
-    // - every other exit invalidates the path, then releases: v1 success and
-    //   failure (uploadEndChecked, uploadStop, a failed uploadCheck), a v2
-    //   failure, mismatch, retry-later or abort (uploadStop, and resetUpload ->
-    //   endUploadScope(false), which every end of a v2 upload runs), and, as
-    //   backstops, recoverFromOutOfMemory and sweepAfterRequest. A v1 upload has
+    // - every other exit invalidates the path, then releases, in endUpload: v1
+    //   success and failure (uploadEndChecked, uploadStop, a failed
+    //   uploadCheck), a v2 failure, mismatch, retry-later or abort (uploadStop,
+    //   and resetUpload -> endUploadScope(false), which every end of a v2
+    //   upload runs), and, as backstops, dropRequest, sweepAfterRequest and
+    //   Web_Server::end. A v1 upload has
     //   no cache entry to publish, but it did replace the file's bytes, so it
     //   invalidates: an earlier v2 proof for the name must not survive it.
     // - a failed open releases it at once (uploadStartOrThrow, uploadStart).
@@ -271,9 +252,21 @@ namespace WebUI {
     // check on its path, and (writers excluding writers) that path, for good.
     static std::optional<fsmut::WriteScope> s_upload_write_scope;
 
-    static void releaseV1Upload() {
-        s_upload_write_scope.reset();  // invalidate the path, then release its reservation
-        s_v1_upload_reservation.reset();
+    bool Web_Server::claimUpload() {
+        if (s_uploadClaim && s_uploadClaim->held()) {
+            return true;
+        }
+        s_uploadClaim.reset();
+        s_uploadClaim.emplace(JobRec::instance(), JobRec::SlotWho::of(JobRec::SlotOwner::Request), JobRec::SlotLabel::Upload);
+        return s_uploadClaim->held();
+    }
+
+    void Web_Server::finishUploadRequest() noexcept {
+        s_uploadClaim.reset();  // done(); the protocol loop frees the slot
+    }
+
+    bool Web_Server::uploadHoldsClaim() {
+        return s_uploadClaim && s_uploadClaim->held();
     }
 
     void Web_Server::endUploadScope(bool commit) noexcept {
@@ -456,8 +449,7 @@ namespace WebUI {
             MDNS.addService("http", "tcp", _port);
         }
 
-        HashFS::hash_all();
-        ApiV2::addTxt();  // d3 4.4: TXT on _http._tcp (STA only); after hash_all, `model` needs the config hash
+        ApiV2::addTxt();  // d3 4.4: TXT on _http._tcp (STA only); `model` needs the config hash, built in setup() (Main.cpp) before Wi-Fi starts
 
         _setupdone = true;
         return no_error;
@@ -467,6 +459,15 @@ namespace WebUI {
         _setupdone = false;
         // Don't carry a raised upload guard across a WiFi stop/start .
         releaseUploadLinkGuard();
+        // Spec 2.8: an upload still in flight ends here, before the server is
+        // torn down: its file closed and removed, its claim set done.
+        endUpload(UploadEnd::Remove);
+        ApiV2::abandonUpload();
+        finishUploadRequest();
+        _upload_status = UploadStatus::NONE;
+        if (config && config->_oled) {
+            config->_oled->clearBusy(BusyReason::FileUpload);
+        }
 
 #    ifdef ENABLE_SSDP
         SSDP.end();
@@ -591,6 +592,14 @@ namespace WebUI {
         if (Pairing::gate(*_webserver, nullptr, &signer) == Pairing::Gate::Refused) {
             return;
         }
+        // L1: a body the core cut at a NUL (its "plain" argument is a C-string
+        // copy) is refused whole, not run as its prefix. While enforcing the
+        // gate already refuses it; this covers open mode. A GET commandText
+        // keeps a decoded %00 (urlDecode appends it), so the check below sees it.
+        if (Pairing::plainBodyCut(*_webserver)) {
+            _webserver->send(400, "text/plain", "Invalid command");
+            return;
+        }
         AuthenticationLevel auth_level = is_authenticated();
         std::string         cmd;
         // While enforcing, the bytes the gate hashed; in open mode main's
@@ -599,14 +608,20 @@ namespace WebUI {
         bool          failed = false;
         const String* plain  = Pairing::handlerPlain(*_webserver, owned, failed);
         if (plain != nullptr) {
-            cmd = std::string(plain->c_str());
+            cmd = std::string(plain->c_str(), plain->length());
         } else if (failed) {
             _webserver->send(200, "text/plain", "Invalid command");  // the copy could not allocate
             return;
         } else if (_webserver->hasArg("commandText")) {
-            cmd = std::string(_webserver->arg("commandText").c_str());
+            String text = _webserver->arg("commandText");
+            cmd         = std::string(text.c_str(), text.length());
         } else {
             _webserver->send(200, "text/plain", "Invalid command");
+            return;
+        }
+        // Refuse an overlong or NUL-bearing command whole (L1), before any C-string use.
+        if (!commandTextAcceptable(cmd.data(), cmd.length())) {
+            _webserver->send(400, "text/plain", "Invalid command");
             return;
         }
         //if it is internal command [ESPXXX]<parameter>
@@ -614,9 +629,10 @@ namespace WebUI {
         int ESPpos = cmd.find("[ESP");
         if (ESPpos != std::string::npos) {
             char line[256];
-            strncpy(line, cmd.c_str(), 255);
+            memcpy(line, cmd.data(), cmd.length());
+            line[cmd.length()] = '\0';
             webClient.attachWS(_webserver, silent);
-            Error       err = settings_execute_line(line, webClient, auth_level);
+            Error       err = settings_execute_line(line, webClient, auth_level, SlotContext::forRequest());
             std::string answer;
             if (err == Error::Ok) {
                 answer = "ok\n";
@@ -728,17 +744,25 @@ namespace WebUI {
                 newpassword.toCharArray(pwdbuf, MAX_LOCAL_PASSWORD_LENGTH + 1);
 
                 if (COMMANDS::isLocalPasswordValid(pwdbuf)) {
-                    Error err;
-
-                    if (sUser == DEFAULT_ADMIN_LOGIN) {
-                        err = admin_password->setStringValue(pwdbuf);
-                    } else {
-                        err = user_password->setStringValue(pwdbuf);
-                    }
-                    if (err != Error::Ok) {
+                    // A setting write: it claims the slot first (spec 2.4).
+                    JobRec::SlotClaim pwClaim(JobRec::instance(), JobRec::SlotWho::of(JobRec::SlotOwner::Request), JobRec::SlotLabel::Setting);
+                    if (!pwClaim.held()) {
                         msg_alert_error = true;
-                        smsg            = "Error: Cannot apply changes";
-                        code            = 500;
+                        smsg            = "Error: Busy";
+                        code            = 409;
+                    } else {
+                        Error err;
+
+                        if (sUser == DEFAULT_ADMIN_LOGIN) {
+                            err = admin_password->setStringValue(pwdbuf);
+                        } else {
+                            err = user_password->setStringValue(pwdbuf);
+                        }
+                        if (err != Error::Ok) {
+                            msg_alert_error = true;
+                            smsg            = "Error: Cannot apply changes";
+                            code            = 500;
+                        }
                     }
                 } else {
                     msg_alert_error = true;
@@ -912,68 +936,61 @@ namespace WebUI {
                         s_upload_localfs  = !resolvesToSd(s_contract.sig.dest.c_str(), fs);  // the same resolution as the name's
                     }
                 }
-                // No step runs while a job runs, SD included (owner decision
-                // 2026-10-02): refused before the file is opened and before the
-                // busy screen is set.
-                auto step = [](auto&& f) {
-                    if (uploadStepNow() == UploadRefusalRules::UploadStep::Refuse) {
-                        return false;
-                    }
-                    f();
-                    return true;
-                };
                 bool ran = true;
-                if (upload.status == UPLOAD_FILE_START && uploadStepNow() != UploadRefusalRules::UploadStep::Refuse &&
-                    uploadMemoryShortNow()) {
-                    //  R3.6: before the file is opened, the busy screen set
-                    // or anything allocated for it. A busy refusal wins.
-                    _upload_status      = UploadStatus::FAILED;
-                    s_upload_low_memory = true;
-                    log_warn("Upload rejected: " << kLowMemory);
-                    pushError(ESP_ERROR_UPLOAD, kLowMemory, UploadRefusalRules::kNoEarlyReply);  // no early reply: the handler sends the 503
-                } else if (upload.status == UPLOAD_FILE_START && s_contract.active) {
-                    // The signed size, and the part file beside the signed
-                    // destination: the destination itself is not opened.
-                    const std::string part = Pairing::UploadContract::partPath(s_contract.sig.dest);
-                    sha256_init(s_contract.sha);
-                    ran = uploadStepNow() != UploadRefusalRules::UploadStep::Refuse && (s_upload_localfs || reserveV1Upload());
-                    if (ran) {
+                if (upload.status == UPLOAD_FILE_START) {
+                    // Spec 2.8: the slot is claimed first, SD and LocalFS alike,
+                    // then the state (owner decision 2026-10-02: no upload
+                    // outside Idle), then memory; all before the file is opened
+                    // and the busy screen set. A refused claim is the existing
+                    // busy. WRITE and END run under this claim, unchecked.
+                    if (!claimUpload() || UploadRefusalRules::uploadStep(sys.state) == UploadRefusalRules::UploadStep::Refuse) {
+                        ran = false;
+                    } else if (Pairing::UploadContract::discardAtEnd(Pairing::service().enforcing(), Pairing::uploadSigned())) {
+                        // As v2 does: a pairing change holds the slot through its
+                        // write, so one that committed between the gate and this
+                        // claim is seen here, and none can commit after it. An
+                        // unsigned upload begun in open mode is refused before
+                        // anything is opened or truncated (the contract's 400).
+                        _upload_status            = UploadStatus::FAILED;
+                        s_upload_contract_refused = true;
+                        log_info("Upload refused: begun before pairing was enforced, nothing opened");
+                    } else if (uploadMemoryShortNow()) {
+                        //  R3.6: before the file is opened, the busy screen set
+                        // or anything allocated for it. A busy refusal wins.
+                        _upload_status      = UploadStatus::FAILED;
+                        s_upload_low_memory = true;
+                        log_warn("Upload rejected: " << kLowMemory);
+                        pushError(ESP_ERROR_UPLOAD, kLowMemory, UploadRefusalRules::kNoEarlyReply);  // no early reply: the handler sends the 503
+                    } else if (s_contract.active) {
+                        // The signed size, and the part file beside the signed
+                        // destination: the destination itself is not opened.
+                        const std::string part = Pairing::UploadContract::partPath(s_contract.sig.dest);
+                        sha256_init(s_contract.sha);
                         uploadStart(part.c_str(), s_contract.sig.size, fs);
                         // The part file is new: a failure must not unlist the
                         // destination, which was never touched .
                         s_upload_replaces_existing = false;
-                    }
-                } else if (upload.status == UPLOAD_FILE_START) {
-                    std::string sizeargname(upload.filename.c_str());
-                    sizeargname += "S";
-                    size_t filesize = _webserver->hasArg(sizeargname.c_str()) ? _webserver->arg(sizeargname.c_str()).toInt() : 0;
-                    // An SD upload reserves the card first (spec 5.6): refused
-                    // as busy when a job is admitted, homing, running, paused
-                    // or in teardown, or another upload holds it.
-                    ran = uploadStepNow() != UploadRefusalRules::UploadStep::Refuse && (s_upload_localfs || reserveV1Upload());
-                    if (ran) {
+                    } else {
+                        std::string sizeargname(upload.filename.c_str());
+                        sizeargname += "S";
+                        size_t filesize = _webserver->hasArg(sizeargname.c_str()) ? _webserver->arg(sizeargname.c_str()).toInt() : 0;
                         uploadStart(upload.filename.c_str(), filesize, fs);
                     }
                 } else if (upload.status == UPLOAD_FILE_WRITE) {
-                    ran = step([&] {
-                        if (s_contract.active) {
-                            sha256_update(s_contract.sha, upload.buf, upload.currentSize);
-                        }
-                        uploadWrite(upload.buf, upload.currentSize);
-                    });
+                    if (s_contract.active) {
+                        sha256_update(s_contract.sha, upload.buf, upload.currentSize);
+                    }
+                    uploadWrite(upload.buf, upload.currentSize);
                 } else if (upload.status == UPLOAD_FILE_END && s_contract.active) {
-                    ran = step([&] {
-                        uint8_t got[32];
-                        sha256_final(s_contract.sha, got);
-                        if (Pairing::UploadContract::atEnd(s_contract.sig, _uploadBytesReceived, got) !=
-                            Pairing::UploadContract::EndDecision::Keep) {
-                            log_info("Upload refused: size or digest is not the signed one, " << s_contract.sig.dest << " untouched");
-                            s_upload_digest_mismatch = true;
-                            uploadStop();  // closes and removes the part file; releases the reservations
-                            return;
-                        }
+                    uint8_t got[32];
+                    sha256_final(s_contract.sha, got);
+                    if (Pairing::UploadContract::atEnd(s_contract.sig, _uploadBytesReceived, got) != Pairing::UploadContract::EndDecision::Keep) {
+                        log_info("Upload refused: size or digest is not the signed one, " << s_contract.sig.dest << " untouched");
+                        s_upload_digest_mismatch = true;
+                        uploadStop();  // closes and removes the part file; sets the claim done
+                    } else {
                         uploadEnd(s_contract.sig.size);  // closes, checks, then the part file replaces the destination
-                    });
+                    }
                 } else if (upload.status == UPLOAD_FILE_END &&
                            Pairing::UploadContract::discardAtEnd(Pairing::service().enforcing(), Pairing::uploadSigned())) {
                     // Begun in open mode; the machine enforces now. An unsigned
@@ -985,7 +1002,7 @@ namespace WebUI {
                     std::string sizeargname(upload.filename.c_str());
                     sizeargname += "S";
                     size_t filesize = _webserver->hasArg(sizeargname.c_str()) ? _webserver->arg(sizeargname.c_str()).toInt() : 0;
-                    ran             = step([&] { uploadEnd(filesize); });
+                    uploadEnd(filesize);
                 } else {  //Upload cancelled
                     if (v1AbortFollowsEnd(_uploadFile != nullptr)) {
                         // ABORTED after END: a later part of the request failed
@@ -1174,11 +1191,25 @@ namespace WebUI {
             return;
         }
 
-        // A LocalFS delete, deletedir, createdir or rename is refused with 409
-        // while a job runs. The listing that follows only reads.
-        if (isLocalFs(fs) && _webserver->hasArg("action") && _webserver->hasArg("filename") && !flashWriteAllowedNow()) {
-            sendStatus(409, kFlashBusy);
-            return;
+        // Spec 2.4: a delete, deletedir, createdir or rename, SD or LocalFS,
+        // claims the slot first; refused with 409 while anything else holds
+        // it. An upload in this same request already holds its own claim.
+        // The listing that follows only reads.
+        std::optional<JobRec::SlotClaim> fileClaim;
+        if (_webserver->hasArg("action") && _webserver->hasArg("filename") && !uploadHoldsClaim()) {
+            fileClaim.emplace(JobRec::instance(), JobRec::SlotWho::of(JobRec::SlotOwner::Request), JobRec::SlotLabel::File);
+            if (!fileClaim->held()) {
+                sendStatus(409, kFlashBusy);
+                return;
+            }
+        }
+        // Spec 2.2 rule 7: under the claim (this one, or the upload's) the action keeps the
+        // machine-state check. The slot can be Free outside Idle (CheckMode after $C).
+        if (_webserver->hasArg("action") && _webserver->hasArg("filename")) {
+            if (!UploadRefusalRules::backgroundWriteAllowed(sys.state)) {
+                sendStatus(409, kFlashBusy);
+                return;
+            }
         }
 
         // Handle deletions and directory creation
@@ -1462,12 +1493,10 @@ namespace WebUI {
                 try {
                     uploadStop();
                 } catch (...) {}
-                if (_uploadFile) {
-                    delete _uploadFile;
-                    _uploadFile = nullptr;
-                }
+                endUpload(UploadEnd::Remove);  // a no-op unless uploadStop threw before its own
             }
-            s_upload_write_scope.reset();  // nothing open is left: no write is in flight
+            s_uploadOpen.active = false;   // nothing open is left: nothing to remove later
+            s_upload_write_scope.reset();  // and no write is in flight
             _upload_status = UploadStatus::FAILED;
             send_line(allChannels, "[MSG:WARN: Upload failed: out of memory]", true);  // a literal: no allocation
             try {
@@ -1479,22 +1508,10 @@ namespace WebUI {
     void Web_Server::uploadStartOrThrow(const char* filename, size_t filesize, const char* fs) {
         std::error_code ec;
 
-        // Set here, the step every upload (v1 and v2) passes through, so the
-        // OOM recovery and the sweep classify this upload's file by its own
-        // filesystem, not a previous v1 upload's. fileUpload() also sets it at
-        // START, before the step, for uploadStepNow(). By the resolved path,
-        // as fileUpload() decides the reservation.
+        // Set here, the step every upload (v1 and v2) passes through, so this
+        // upload's file is classified by its own filesystem, not a previous v1
+        // upload's. By the resolved path, as fileUpload() decides.
         s_upload_localfs = !resolvesToSd(filename, fs);
-
-        // A parked partial LocalFS file is removed now, before this one is
-        // opened ( F5): at most one is ever parked.
-        if (isLocalFs(fs) && !removeParkedUpload()) {
-            _upload_status = UploadStatus::FAILED;
-            s_upload_busy  = true;
-            log_info("Upload rejected: " << kFlashBusy);
-            pushError(ESP_ERROR_UPLOAD, kFlashBusy, UploadRefusalRules::kNoEarlyReply);  // no early reply: the handler sends the 409
-            return;
-        }
 
         FluidPath fpath { filename, fs, ec };
         if (ec) {
@@ -1523,6 +1540,16 @@ namespace WebUI {
                 // Read before the open, so a card change during the open is
                 // seen as a change (spec 8.1: cleanup then deletes nothing).
                 _uploadGenAtOpen = MediaGen::current();
+                // Spec 2.8: the path and generation are recorded before the
+                // open, so every end can remove the file without allocating.
+                // A path the record cannot hold is refused: its file could
+                // not be cleaned up.
+                if (!UploadCleanup::recordOpen(s_uploadOpen, fpath.c_str(), !s_upload_localfs, _uploadGenAtOpen)) {
+                    _upload_status = UploadStatus::FAILED;
+                    log_info("Upload failed - path too long: " << fpath.c_str());
+                    pushError(ESP_ERROR_FILE_CREATION, "File creation failed");
+                    return;
+                }
                 // Spec 8.3: the file is reserved before it is opened; refused while
                 // a job is admitted to it (the pin). Its release drops the path's
                 // cache entry (d3 4.8.3 step 8).
@@ -1530,6 +1557,7 @@ namespace WebUI {
                 s_upload_write_scope.emplace(fpath.c_str());
                 if (!s_upload_write_scope->ok()) {
                     s_upload_write_scope.reset();
+                    s_uploadOpen.active = false;  // nothing opened
                     _upload_status = UploadStatus::FAILED;
                     s_upload_busy  = true;
                     log_info("Upload rejected: " << fpath.c_str() << " is pinned for a job or reservations full");
@@ -1547,9 +1575,21 @@ namespace WebUI {
             } catch (const Error err) {
                 _uploadFile    = nullptr;
                 s_upload_write_scope.reset();  // nothing open: the open's own reservation ends here
+                s_uploadOpen.active = false;
                 _upload_status = UploadStatus::FAILED;
                 log_info("Upload failed - cannot create file");
                 pushError(ESP_ERROR_FILE_CREATION, "File creation failed");
+            } catch (...) {
+                // F9: any other throw (bad_alloc, a filesystem error) before the
+                // open succeeded: the record was armed for a file this upload
+                // never opened, which may be a pre-existing file. Disarm it, so
+                // no end removes that file. Once opened, the record stays, so
+                // the caller's cleanup removes the file this upload truncated.
+                if (_uploadFile == nullptr) {
+                    s_upload_write_scope.reset();
+                    s_uploadOpen.active = false;
+                }
+                throw;
             }
         }
     }
@@ -1588,7 +1628,7 @@ namespace WebUI {
 
     // Spec 8.1: the upload is kept only after a checked close. False when
     // closeChecked() failed (or no file was open); the file is then removed,
-    // unless the media changed since it was opened (removeFailedUploadFile).
+    // unless the media changed since it was opened (endUpload).
     bool Web_Server::uploadEndChecked(size_t filesize, bool keepScope) {
         releaseUploadLinkGuard();  //  restore normal disconnect detection
         // A signed v1 upload (the contract) sends nothing from here: each
@@ -1643,25 +1683,17 @@ namespace WebUI {
             // The upload contract (enforcing, v1 only): the part file, closed,
             // its size and digest verified at END, now replaces the
             // destination. On success pathname names the destination for the
-            // listing below; on failure it still names the part file, which
-            // the failure branch below removes.
+            // listing below; on failure the part file was removed in the
+            // same step (commitUploadPart, endUpload).
             if (signedEnd && closed && _upload_status != UploadStatus::FAILED && !commitUploadPart(pathname)) {
                 _upload_status = UploadStatus::FAILED;
             }
         }
-        // A failed close or a size mismatch (the only ways to reach here FAILED:
-        // fileUpload() skips uploadEnd() once an upload has failed) must not leave
-        // the file on the card. Remove it here, since _uploadFile is now null and
-        // uploadCheck() no longer can, and skip the added-file notifications.
-        if (!pathname.empty() && _upload_status == UploadStatus::FAILED) {
-            std::error_code ec;
-            FluidPath       filepath { pathname, "", ec };
-            if (ec) {
-                log_warn("Upload cleanup skipped, filesystem inaccessible: " << pathname);
-            } else {
-                removeFailedUploadFile(filepath);
-            }
-        } else if (!pathname.empty()) {
+        // A failed close, a size mismatch or a failed commit (the only ways to
+        // reach here FAILED: fileUpload() skips uploadEnd() once an upload has
+        // failed) must not leave the file on the card: it is removed below
+        // (endUpload), and gets no added-file notifications.
+        if (!pathname.empty() && _upload_status != UploadStatus::FAILED) {
             log_info("uploadEnd, no error, filepath: " << pathname);
 
             // Incremental SD menu refresh . Helper
@@ -1678,7 +1710,7 @@ namespace WebUI {
                 strncpy(recent_file_path, pathname.erase(0,3).c_str(), LIST_NAME_MAX_PATH);
                 config->_oled->_menu->set_recent_file(recent_file_path, true);
             }
-        } else {
+        } else if (pathname.empty()) {
             _upload_status = UploadStatus::FAILED;
             log_info("Upload failed - file not open");
             pushError(ESP_ERROR_FILE_CLOSE, "File close failed", early);
@@ -1695,112 +1727,206 @@ namespace WebUI {
         if (config && config->_oled) {
             config->_oled->clearBusy(BusyReason::FileUpload);
         }
-        if (keepScope && _upload_status == UploadStatus::SUCCESSFUL) {
-            // v2 success (PR 4 gate R1): the write scope is held until handleFiles
-            // has published the cache entry (endUploadScope). No v1 reservation.
-            s_v1_upload_reservation.reset();
+        // Either way the claim stays held until the request is over
+        // (sweepAfterRequest), so a later file part and this request's own
+        // handler find it held.
+        if (_upload_status != UploadStatus::SUCCESSFUL) {
+            endUpload(UploadEnd::Remove);  // the failed file is removed (spec 2.8)
         } else {
-            releaseV1Upload();  // spec 5.6: the file is closed and its cleanup ran
+            // Kept (a signed upload was committed above). A v2 upload's write
+            // scope is held until handleFiles has published the cache entry
+            // (endUploadScope).
+            endUpload(UploadEnd::Keep, keepScope);
         }
         return closed;
     }
 
-    // Removes a failed or abandoned upload's file (closed by the caller), and
-    // unlists the original it overwrote . Spec 8.1: an SD file is left
-    // alone when the media generation changed since it was opened, since the
-    // same name may now be another card's file. LocalFS is not removable media,
-    // so its partial file is always removed. A cleanup failure is logged only.
-    void Web_Server::removeFailedUploadFile(const std::filesystem::path& filepath) {
-        if (!s_upload_localfs && !ApiV2Rules::cleanupMayDelete(_uploadGenAtOpen, MediaGen::current())) {
-            log_warn("Upload cleanup skipped, the card changed: " << filepath.c_str());
-            return;
-        }
-        std::error_code ec;
-        if (s_upload_write_scope && s_upload_write_scope->covers(filepath)) {
-            s_upload_write_scope->remove(ec);  // under the upload's own reservation: never refused (spec 8.3)
-        } else {
-            fsmut::remove(filepath, ec);
-        }
-        if (ec) {
-            log_warn("Upload cleanup failed, could not remove " << filepath.c_str() << ": " << ec.message());
-        }
-        HashFS::rehash_file(filepath);
-        if (s_upload_replaces_existing) {
-            sd_files_removed(filepath.c_str(), false);  // a failed overwrite unlists the original 
-        }
-    }
+    // What the last endUpload(Commit) did, for commitUploadPart's reply.
+    static UploadCleanup::CardStep                 s_commitStep = UploadCleanup::CardStep::NothingOpen;
+    static Pairing::UploadContract::ReplaceOutcome s_commitOutcome {};
+    static bool                                    s_commitPartLeft = false;  // a failed commit's part file could not be removed
 
-    // The upload contract's replace step: the verified part file (pathname)
-    // takes the signed destination's name (UploadContract::replacePart,
-    // host-tested): a rename, and on FAT, where a rename over an existing
-    // file is refused, remove the destination and rename again. No recovery
-    // copy is kept (owner decision 2026-11-30). True, pathname = the
-    // destination, on success. False, pathname untouched, when the file could
-    // not be put in place: the caller then removes the part file, and
-    // s_upload_busy is set for a refused (pinned) name (the reply is 409);
-    // any other failure replies 500 "upload again".
+    // The upload contract's replace step: the verified part file takes the
+    // signed destination's name (UploadContract::replacePart, host-tested,
+    // run as endUpload's guarded step): a rename, and on FAT, where a rename
+    // over an existing file is refused, remove the destination and rename
+    // again. No recovery copy is kept (owner decision 2026-11-30). True,
+    // pathname = the destination, on success. False, pathname untouched,
+    // when the file could not be put in place: the part file was then
+    // removed in the same step (unless the card changed), and s_upload_busy
+    // is set for a refused (pinned) name (the reply is 409); any other
+    // failure replies 500 "upload again".
     bool Web_Server::commitUploadPart(std::string& pathname) {
         const std::string& dest = s_contract.sig.dest;
-        if (!s_upload_localfs && !ApiV2Rules::cleanupMayDelete(_uploadGenAtOpen, MediaGen::current())) {
-            // Spec 8.1: another card may hold these names now.
-            log_warn("Upload not kept, the card changed: " << dest);
-            pushError(ESP_ERROR_UPLOAD, "Upload failed: the card changed", UploadRefusalRules::kNoEarlyReply);
-            return false;
-        }
-        std::error_code ec;
-        FluidPath       destPath { dest.c_str(), "", ec };  // holds the card mounted across the renames
+        std::error_code    ec;
+        FluidPath          destPath { dest.c_str(), "", ec };  // holds the card mounted across the renames
         if (ec) {
             log_warn("Upload not kept, filesystem inaccessible: " << dest);
             pushError(ESP_ERROR_FILE_CLOSE, "Upload failed: filesystem inaccessible", UploadRefusalRules::kNoEarlyReply);
             return false;
         }
-        const std::string part = pathname;
-        // The part file's own reservation ends here (invalidate, release):
-        // fsmut::rename reserves both names itself, and a held reservation of
-        // the same name would refuse it. The v1 card reservation stays held,
-        // so no job can be admitted in between.
-        s_upload_write_scope.reset();
-        using Pairing::UploadContract::Step;
-        const Pairing::UploadContract::ReplaceOutcome o = Pairing::UploadContract::replacePart(
-            part,
-            dest,
-            [](const std::string& from, const std::string& to) {
-                std::error_code e;
-                fsmut::rename(std::filesystem::path(from), std::filesystem::path(to), e);
-                if (!e) {
-                    return Step::Ok;
-                }
-                if (fsmut::refused(e)) {
-                    return Step::Busy;
-                }
-                // FAT refuses to rename over a file with FR_EXIST -> EEXIST.
-                return e == std::errc::file_exists ? Step::Exists : Step::Failed;
-            },
-            [](const std::string& p) {
-                std::error_code e;
-                fsmut::remove(std::filesystem::path(p), e);
-                return !e ? Step::Ok : fsmut::refused(e) ? Step::Busy : Step::Failed;
-            });
-        HashFS::rehash_file(std::filesystem::path(part));
-        HashFS::rehash_file(destPath);
-        switch (o.result) {
+        endUpload(UploadEnd::Commit);
+        switch (s_commitStep) {
+            case UploadCleanup::CardStep::Ran:
+                break;
+            case UploadCleanup::CardStep::SkippedCardChanged:
+                // Spec 8.1: another card may hold these names now.
+                log_warn("Upload not kept, the card changed: " << dest);
+                pushError(ESP_ERROR_UPLOAD, "Upload failed: the card changed", UploadRefusalRules::kNoEarlyReply);
+                return false;
+            case UploadCleanup::CardStep::NothingOpen:
+                s_commitOutcome = {};  // nothing was recorded: nothing was put in place
+                break;
+        }
+        switch (s_commitOutcome.result) {
             case Pairing::UploadContract::Replace::Replaced:
                 pathname = dest;
                 return true;
             case Pairing::UploadContract::Replace::RefusedBusy:
-                s_upload_busy = true;  // the handler replies 409; the part file is removed as any failed upload's
+                s_upload_busy = true;  // the handler replies 409; the part file was removed as any failed upload's
                 log_info("Upload not kept: " << dest << " is pinned for a job or reservations full");
                 pushError(ESP_ERROR_UPLOAD, kFlashBusy, UploadRefusalRules::kNoEarlyReply);
                 return false;
             case Pairing::UploadContract::Replace::Failed:
                 break;
         }
-        if (o.destRemoved) {
-            sd_files_removed(dest.c_str(), false);  // the name holds nothing now: unlist it 
-        }
-        log_error("Upload not kept: could not replace " << dest << (o.destRemoved ? "; the old file was removed" : "; it is unchanged"));
+        log_error("Upload not kept: could not replace " << dest << (s_commitOutcome.destRemoved ? "; the old file was removed" : "; it is unchanged"));
         pushError(ESP_ERROR_FILE_CLOSE, "Upload failed: could not replace the file", UploadRefusalRules::kNoEarlyReply);
         return false;
+    }
+
+    // Spec 2.8: every end of an upload, in order: close, the one guarded
+    // step, the bookkeeping that must stay outside the media lock, the write
+    // scope's end, the record cleared. The claim is left to the caller.
+    void Web_Server::endUpload(UploadEnd how, bool holdScope) noexcept {
+        try {
+            // Runs last, on the way out of a throw too: a leaked write scope
+            // would hold its reservation and its path for good.
+            struct Finish {
+                bool holdScope;
+                ~Finish() {
+                    if (!holdScope) {
+                        s_upload_write_scope.reset();  // invalidate the path, then release its reservation
+                    }  // a v2 Keep: held until handleFiles publishes the cache entry (endUploadScope)
+                    s_uploadOpen.active = false;
+                }
+            } finish { how == UploadEnd::Keep && holdScope };
+
+            // 1. Close.
+            if (_uploadFile) {
+                delete _uploadFile;  // closes the file
+                _uploadFile = nullptr;
+            }
+
+            // 2. The guarded step: for SD, only the generation comparison and
+            // fn run under MediaLock. No logging, rehash or menu work inside.
+            bool                    ok   = false;
+            UploadCleanup::CardStep step = UploadCleanup::CardStep::NothingOpen;
+            if (how == UploadEnd::Remove) {
+                step = UploadCleanup::withCardUnchanged(
+                    s_uploadOpen,
+                    MediaLock::mutex(),
+                    MediaGen::current,
+                    [](const char* path) {
+                        // Spec 2.8: allocates nothing, so it also runs inside
+                        // the out-of-memory unwind. The record holds the full
+                        // VFS path ("/sd/...", "/littlefs/..."), the one the
+                        // write scope was taken on: the scope, still held
+                        // here, covers it by construction, and Finish
+                        // invalidates and releases it afterwards.
+                        return ::remove(path) == 0;
+                    },
+                    ok);
+            } else if (how == UploadEnd::Commit) {
+                s_commitStep     = UploadCleanup::CardStep::NothingOpen;
+                s_commitOutcome  = {};
+                s_commitPartLeft = false;
+                // The part file's own reservation ends here (invalidate,
+                // release): fsmut::rename reserves both names itself, and a
+                // held reservation of the same name would refuse it. The
+                // claim stays held, so no job can be admitted in between.
+                s_upload_write_scope.reset();
+                using Pairing::UploadContract::Step;
+                try {
+                    step = UploadCleanup::withCardUnchanged(
+                        s_uploadOpen,
+                        MediaLock::mutex(),
+                        MediaGen::current,
+                        [](const char* part) {
+                            s_commitOutcome = Pairing::UploadContract::replacePart(
+                                part,
+                                s_contract.sig.dest,
+                                [](const std::string& from, const std::string& to) {
+                                    std::error_code e;
+                                    fsmut::rename(std::filesystem::path(from), std::filesystem::path(to), e);
+                                    if (!e) {
+                                        return Step::Ok;
+                                    }
+                                    if (fsmut::refused(e)) {
+                                        return Step::Busy;
+                                    }
+                                    // FAT refuses to rename over a file with FR_EXIST -> EEXIST.
+                                    return e == std::errc::file_exists ? Step::Exists : Step::Failed;
+                                },
+                                [](const std::string& p) {
+                                    std::error_code e;
+                                    fsmut::remove(std::filesystem::path(p), e);
+                                    return !e ? Step::Ok : fsmut::refused(e) ? Step::Busy : Step::Failed;
+                                });
+                            if (s_commitOutcome.result != Pairing::UploadContract::Replace::Replaced) {
+                                // A failed upload's part file goes, in the same step.
+                                std::error_code e;
+                                fsmut::remove(std::filesystem::path(part), e);
+                                s_commitPartLeft = static_cast<bool>(e);  // logged after the lock
+                            }
+                            return s_commitOutcome.result == Pairing::UploadContract::Replace::Replaced;
+                        },
+                        ok);
+                } catch (...) {
+                    // F7: an allocation in the commit (its paths and strings)
+                    // failed, maybe before the rename or the part's removal.
+                    // The record is still active here (Finish clears it on the
+                    // way out), so the part file goes with the same
+                    // generation-checked, allocation-free removal as any
+                    // failed upload. After a rename that already ran, the part
+                    // name holds nothing and the removal finds nothing. The
+                    // upload is reported failed; the literal allocates nothing.
+                    s_commitOutcome = {};
+                    bool removed    = false;
+                    step            = UploadCleanup::withCardUnchanged(
+                        s_uploadOpen, MediaLock::mutex(), MediaGen::current, [](const char* part) { return ::remove(part) == 0; }, removed);
+                    send_line(allChannels, "[MSG:WARN: Upload not kept: out of memory during the commit]", true);
+                }
+                s_commitStep = step;
+            }
+
+            // 3. After the lock.
+            if (step == UploadCleanup::CardStep::SkippedCardChanged) {
+                log_warn("Upload cleanup skipped, the card changed: " << s_uploadOpen.path);
+            } else if (step == UploadCleanup::CardStep::Ran && how == UploadEnd::Remove) {
+                if (!ok) {
+                    log_warn("Upload cleanup failed, could not remove " << s_uploadOpen.path);
+                }
+                HashFS::rehash_file(std::filesystem::path(s_uploadOpen.path));
+                if (s_upload_replaces_existing) {
+                    sd_files_removed(s_uploadOpen.path, false);  // a failed overwrite unlists the original 
+                }
+            } else if (step == UploadCleanup::CardStep::Ran && how == UploadEnd::Commit) {
+                HashFS::rehash_file(std::filesystem::path(s_uploadOpen.path));
+                HashFS::rehash_file(std::filesystem::path(s_contract.sig.dest));
+                if (s_commitPartLeft) {
+                    log_warn("Upload cleanup failed, could not remove " << s_uploadOpen.path);
+                }
+                if (s_commitOutcome.result == Pairing::UploadContract::Replace::Failed && s_commitOutcome.destRemoved) {
+                    sd_files_removed(s_contract.sig.dest.c_str(), false);  // the name holds nothing now: unlist it 
+                }
+            }
+        } catch (...) {
+            // Out of memory in the bookkeeping (the removal itself allocates
+            // nothing): reported with a literal, which send_line queues
+            // without copying.
+            send_line(allChannels, "[MSG:WARN: Upload cleanup interrupted: out of memory]", true);
+        }
     }
 
     bool Web_Server::uploadRefusedBusy() {
@@ -1814,13 +1940,7 @@ namespace WebUI {
             config->_oled->clearBusy(BusyReason::FileUpload);
         }
         log_info("Upload cancelled");
-        if (_uploadFile) {
-            std::filesystem::path filepath = _uploadFile->fpath();
-            delete _uploadFile;
-            _uploadFile = nullptr;
-            removeFailedUploadFile(filepath);
-        }
-        releaseV1Upload();  // spec 5.6: the partial file is closed and removed
+        endUpload(UploadEnd::Remove);  // closes and removes the partial file; the claim ends with the request (sweep)
     }
     void Web_Server::uploadCheck() {
         if (_upload_status == UploadStatus::FAILED) {
@@ -1831,18 +1951,14 @@ namespace WebUI {
             if (UploadRefusalRules::dropConnectionOnUploadFailure(uploadRefusedWithReply())) {
                 cancelUpload();  // a busy or low-memory refusal reads the body to the end, so the handler sends the 409 or 503
             }
-            if (_uploadFile) {
-                std::filesystem::path filepath = _uploadFile->fpath();
-                delete _uploadFile;
-                _uploadFile = nullptr;
-                removeFailedUploadFile(filepath);
-            }
+            endUpload(UploadEnd::Remove);  // closes and removes the partial file, if one is open
             // Clear busy screen on upload failure — without this,
             // FileUpload busy state is stuck permanently (no idle timeout).
             if (config && config->_oled) {
                 config->_oled->clearBusy(BusyReason::FileUpload);
             }
-            releaseV1Upload();  // spec 5.6: a failed upload is over, its file closed and removed
+            // The claim ends with the request (sweepAfterRequest), so a later
+            // file part and the handler's reply are not refused as busy.
         }
     }
 
@@ -1912,26 +2028,19 @@ namespace WebUI {
 
     void Web_Server::dropRequest(const char* warning) {
         _v2ErrorSink = nullptr;
-        switch (UploadCleanup::openFileAction(_uploadFile != nullptr, s_upload_localfs)) {
+        switch (UploadCleanup::openFileAction(_uploadFile != nullptr)) {
             case UploadCleanup::OpenFile::None:
                 break;
-            case UploadCleanup::OpenFile::StopNow:  // an SD file: closed and removed at once
+            case UploadCleanup::OpenFile::StopNow:  // closed and removed at once, SD or LocalFS (spec 2.8)
                 try {
                     uploadStop();
                 } catch (...) {}
-                if (_uploadFile) {
-                    delete _uploadFile;
-                    _uploadFile = nullptr;
-                }
-                break;
-            case UploadCleanup::OpenFile::Park:
-                // A LocalFS file: closing or removing it now would write flash
-                // from inside the out-of-memory unwind ( F5). It is parked
-                // and removed once background writes are allowed; the first
-                // try is the sweep right after this, in handle().
-                parkUploadFile();
                 break;
         }
+        // Whatever uploadStop could not finish (it can run out of memory
+        // before its own endUpload), and a file closed but not yet ended:
+        // closed and removed now. endUpload allocates nothing it cannot lose.
+        endUpload(UploadEnd::Remove);
         // The OLED's upload-busy flag is cleared whether or not a file was
         // open: uploadEnd() nulls _uploadFile before the work that can run
         // out of memory and clears the flag only at its end, so a throw in
@@ -1941,8 +2050,8 @@ namespace WebUI {
         }
         s_upload_replaces_existing = false;
         releaseUploadLinkGuard();
-        releaseV1Upload();       // spec 5.6: after the SD file was closed and removed above
-        ApiV2::abandonUpload();  // releases the v2 upload's reservation the same way
+        ApiV2::abandonUpload();  // the v2 upload's state and write scope
+        finishUploadRequest();   // spec 2.8: after the file was closed and removed above
         _upload_status = UploadStatus::NONE;
         if (_webserver) {
             int fd = _webserver->client().fd();
@@ -1955,34 +2064,32 @@ namespace WebUI {
 
     // Once handleClient() has returned no upload is in flight (UploadCleanupRules.h):
     // clean up after a request the core dropped without UPLOAD_FILE_ABORTED and
-    // without running its handler ( F4), then try to remove a parked LocalFS
-    // file. Cheap when there is nothing to do: a few flag reads.
+    // without running its handler ( F4), then end the request's claim.
+    // Cheap when there is nothing to do: a few flag reads.
     void Web_Server::sweepAfterRequest() {
+        // Spec 2.3: the request's handler and cleanup have finished. Set done
+        // on every way out, a throw included, so no claim reaches the next
+        // request.
+        struct ReleaseAtEnd {
+            ~ReleaseAtEnd() { finishUploadRequest(); }
+        } releaseAtEnd;
         const UploadCleanup::AfterRequest a =
-            UploadCleanup::afterRequest(ApiV2::uploadStarted(), _uploadFile != nullptr, s_upload_localfs, uploadRefusedWithReply());
+            UploadCleanup::afterRequest(ApiV2::uploadStarted(), _uploadFile != nullptr, uploadRefusedWithReply());
         switch (a.file) {
             case UploadCleanup::OpenFile::None:
                 break;
             case UploadCleanup::OpenFile::StopNow:
                 send_line(allChannels, "[MSG:WARN: Upload dropped by the server: partial file removed]", true);
-                uploadStop();  // closes and removes the SD file, releases the link guard, clears the busy screen
-                break;
-            case UploadCleanup::OpenFile::Park:
-                send_line(allChannels, "[MSG:WARN: Upload dropped by the server: partial file removed when idle]", true);
-                releaseUploadLinkGuard();
-                if (config && config->_oled) {
-                    config->_oled->clearBusy(BusyReason::FileUpload);
-                }
-                parkUploadFile();
+                uploadStop();  // closes and removes the file, releases the link guard, clears the busy screen
                 break;
         }
         if (a.resetV2) {
-            ApiV2::abandonUpload();  // also releases a v2 upload's reservation, after the file switch above
+            ApiV2::abandonUpload();  // the v2 upload's state and write scope, after the file switch above
         }
-        // No upload is in flight once handleClient() has returned, and any SD
-        // file was closed and removed above: a v1 reservation still held here
-        // belongs to a request that ended without its cleanup (spec 5.6).
-        releaseV1Upload();
+        // No upload is in flight once handleClient() has returned, and any
+        // open file was ended above: a write scope or an open record still
+        // held here belongs to a request that ended without its cleanup.
+        endUpload(UploadEnd::Remove);
         if (a.clearStatus) {
             _upload_status = UploadStatus::NONE;
             s_upload_replaces_existing = false;
@@ -1992,46 +2099,6 @@ namespace WebUI {
             s_upload_low_memory = false;
             resetUploadContract();
         }
-        if (s_parkedUpload) {
-            removeParkedUpload();
-        }
-    }
-
-    // Moves the open LocalFS upload file to s_parkedUpload without touching it
-    // (no flash write, no allocation).
-    void Web_Server::parkUploadFile() {
-        if (!_uploadFile) {
-            return;
-        }
-        if (!s_parkedUpload) {
-            s_parkedUpload = _uploadFile;
-            _uploadFile    = nullptr;
-            return;
-        }
-        // A second one cannot be left: a LocalFS upload removes the parked file
-        // before it opens its own (uploadStartOrThrow). Should it happen anyway,
-        // this one is removed now.
-        try {
-            uploadStop();
-        } catch (...) {}
-        if (_uploadFile) {
-            delete _uploadFile;
-            _uploadFile = nullptr;
-        }
-    }
-
-    // Closes and removes the parked LocalFS file when background writes are
-    // allowed (no job running). True when nothing is parked afterwards. Out of memory (the path copy) leaves it parked.
-    bool Web_Server::removeParkedUpload() {
-        return UploadCleanup::removeParked(s_parkedUpload != nullptr, flashWriteAllowedNow(), [] {
-            std::filesystem::path filepath = s_parkedUpload->fpath();
-            delete s_parkedUpload;  // closes the file: a flash write
-            s_parkedUpload = nullptr;
-            std::error_code ec;
-            fsmut::remove(filepath, ec);
-            HashFS::rehash_file(filepath);
-            send_line(allChannels, "[MSG:INFO: Partial LocalFS upload removed]", true);
-        });
     }
 
     void Web_Server::handle_Websocket_Event(uint8_t num, uint8_t type, uint8_t* payload, size_t length) {

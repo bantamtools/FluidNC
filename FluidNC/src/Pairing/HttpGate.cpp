@@ -212,6 +212,28 @@ namespace Pairing {
 
     const String* plainBody(WebServer& s) { return plainTail(s, bodyKind(s, methodName(s.method()))); }
 
+    bool plainBodyCut(WebServer& s) {
+        const int n = s.args();
+        return HttpRules::plainBodyCut(bodyKind(s, methodName(s.method())),
+                                       n > 0 ? str(CoreArgs::key(s, n - 1)) : std::string(),
+                                       n > 0 ? CoreArgs::value(s, n - 1).length() : 0,
+                                       s.clientContentLength());
+    }
+
+    const String* queryArgRef(WebServer& s, const char* name, int& count) {
+        count               = 0;
+        const String* first = nullptr;
+        for (int i = 0; i < s.args(); ++i) {
+            const String& k = CoreArgs::key(s, i);
+            if (HttpRules::queryKeyIs(k.c_str(), k.length(), name)) {
+                if (count++ == 0) {
+                    first = &CoreArgs::value(s, i);
+                }
+            }
+        }
+        return first;
+    }
+
     const String* handlerPlain(WebServer& s, String& owned, bool& failed) {
         failed                 = false;
         const bool    enforcing = service().enforcing();

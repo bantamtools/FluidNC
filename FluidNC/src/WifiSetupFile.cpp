@@ -6,9 +6,9 @@
 #include "Driver/sdmmc.h"
 #include "NutsBolts.h"
 #include "FsMutate.h"  // SD mutation wrappers and the mutation reservation (spec 8.3)
-#include "UploadRefusalRules.h"  // backgroundWriteAllowed
-#include "JobRecord.h"        // hasNonTerminal
-#include "System.h"           // sys
+#include "WifiSetupFlow.h"     // the claim, the writes, the delete and the reboot, in order
+#include "JobRecord.h"
+#include "System.h"  // sys.state, for the flow's state check
 #include <system_error>
 #include <cstdio>
 #include <cstring>
@@ -78,6 +78,126 @@ static char* ws_trim(char* s) {
         end--;
     }
     return s;
+}
+
+// The parsed file, gathered for WifiSetupFlow's ports (spec 2.9). Pointers
+// reference check_wifi_setup_file's locals, which outlive apply().
+struct ParsedWifiSetup {
+    char*       mode_val;
+    char*       ssid_val;
+    char*       pass_val;
+    char*       hostname_val;
+    bool        has_hostname;
+    bool        is_join;
+    bool        is_hotspot;
+    bool        is_off;
+    bool        config_controls_mode;
+};
+
+// The NVS writes, under the flow's claim.
+static void wifi_setup_write_settings(void* ctx) {
+    const ParsedWifiSetup& f = *static_cast<ParsedWifiSetup*>(ctx);
+    if (f.is_join) {
+        WebUI::wifi_sta_ssid->setStringValue(f.ssid_val);
+        WebUI::wifi_sta_password->setStringValue(f.pass_val);
+        log_info("WiFi STA credentials updated from wifi_setup.txt");
+        if (!f.config_controls_mode) {
+            WebUI::wifi_mode->setStringValue((char*)"STA>AP");
+            log_info("WiFi mode set to Fallback");
+        }
+    } else if (f.is_hotspot) {
+        WebUI::wifi_ap_ssid->setStringValue(f.ssid_val);
+        WebUI::wifi_ap_password->setStringValue(f.pass_val);
+        log_info("WiFi AP credentials updated from wifi_setup.txt");
+        if (!f.config_controls_mode) {
+            WebUI::wifi_mode->setStringValue((char*)"AP");
+            log_info("WiFi mode set to AP");
+        }
+    } else if (f.is_off) {
+        if (!f.config_controls_mode) {
+            // Save current mode for restore-on-toggle before turning off
+            int8_t currentMode = WebUI::wifi_mode->get();
+            if (currentMode != 0 && currentMode != WebUI::wifi_on_mode->get()) {
+                const char* modeStr = "STA>AP";  // default
+                switch (currentMode) {
+                    case 1: modeStr = "STA"; break;
+                    case 2: modeStr = "AP"; break;
+                    case 3: modeStr = "STA>AP"; break;
+                }
+                WebUI::wifi_on_mode->setStringValue((char*)modeStr);
+            }
+            WebUI::wifi_mode->setStringValue((char*)"Off");
+            log_info("WiFi mode set to Off");
+        }
+    }
+
+    if (f.has_hostname) {
+        // Log the value only if the hostname setting's checker accepted it
+        // (letters, digits and '-'), never raw card text.
+        if (WebUI::wifi_hostname->setStringValue(f.hostname_val) == Error::Ok) {
+            log_info("WiFi hostname set from wifi_setup.txt: " << f.hostname_val);
+        } else {
+            log_warn("wifi_setup.txt: hostname not accepted");
+        }
+    }
+}
+
+static void wifi_setup_delete_file(void*) {
+    std::error_code remove_ec;
+    if (fsmut::remove(WIFI_SETUP_PATH, remove_ec) && !remove_ec) {
+        log_info("wifi_setup.txt deleted from SD card");
+    } else if (fsmut::refused(remove_ec)) {
+        log_warn("Failed to delete wifi_setup.txt: pinned for a job or reservations full");  // spec 8.3
+    } else {
+        log_warn("Failed to delete wifi_setup.txt");
+    }
+}
+
+// False only for "mode off and config already has WiFi off".
+static bool wifi_setup_restart_needed(void* ctx) {
+    const ParsedWifiSetup& f = *static_cast<ParsedWifiSetup*>(ctx);
+    return !(f.is_off && config->_wifiMode == 0);
+}
+
+static void wifi_setup_message(void*, const char* text) {
+    wifi_setup_oled_msg(text);
+}
+
+static State wifi_setup_machine_state(void*) {
+    return sys.state;
+}
+
+// Show the appropriate message and reboot on click (never returns).
+static void wifi_setup_reboot(void* ctx) {
+    const ParsedWifiSetup& f = *static_cast<ParsedWifiSetup*>(ctx);
+    if (f.is_off) {
+        if (f.config_controls_mode) {
+            wifi_setup_oled_msg("Wi-Fi off requested, but mode is locked by config. Click to restart.");
+        } else {
+            wifi_setup_oled_msg("Wi-Fi set to off. Click to restart.");
+        }
+    } else if (config->_wifiMode == 0) {
+        wifi_setup_oled_msg("Wi-Fi credentials saved. Wi-Fi is disabled by config. Click to restart.");
+    } else if (f.config_controls_mode) {
+        // Check if credentials match the enforced mode
+        bool mode_matches = (f.is_join && (config->_wifiMode == 1 || config->_wifiMode == 3)) ||
+                            (f.is_hotspot && (config->_wifiMode == 2 || config->_wifiMode == 3));
+        if (mode_matches) {
+            wifi_setup_oled_msg("Wi-Fi credentials updated. Click to restart.");
+        } else if (f.is_join) {
+            wifi_setup_oled_msg("STA credentials saved (config uses AP). Click to restart.");
+        } else {
+            wifi_setup_oled_msg("AP credentials saved (config uses STA). Click to restart.");
+        }
+    } else {
+        // Config -1, join or hotspot
+        if (f.is_join) {
+            wifi_setup_oled_msg("Wi-Fi network credentials updated. Click to restart.");
+        } else {
+            wifi_setup_oled_msg("Wi-Fi hotspot credentials updated. Click to restart.");
+        }
+    }
+    reboot_on_click();
 }
 
 void check_wifi_setup_file() {
@@ -196,107 +316,37 @@ void check_wifi_setup_file() {
 
     bool config_controls_mode = (config->_wifiMode >= 0);
 
-    // Not applied while a job is running (the setters check Idle only, and
-    // Idle moments inside a job are not safe). The file stays for the next insert.
-    if (!UploadRefusalRules::backgroundWriteAllowed(sys.state, JobRec::instance().hasNonTerminal())) {
-        log_warn("wifi_setup.txt: not applied while a job is running; reinsert the card when idle");
-        wifi_setup_oled_msg("wifi_setup.txt not applied: machine busy. Reinsert the card when idle.");
+    // Not applied while the machine is busy (the setters check Idle only, and
+    // Idle moments inside a job are not safe). WifiSetupFlow claims the operation
+    // slot first, then checks the state (Idle, Alarm or ConfigAlarm); a refusal
+    // shows the busy text and the file stays for the next insert.
+    ParsedWifiSetup parsed {
+        .mode_val = mode_val,
+        .ssid_val = ssid_val,
+        .pass_val = pass_val,
+        .hostname_val = hostname_val,
+        .has_hostname = has_hostname,
+        .is_join = is_join,
+        .is_hotspot = is_hotspot,
+        .is_off = is_off,
+        .config_controls_mode = config_controls_mode,
+    };
+
+    WifiSetupFlow::Ports ports {
+        .ctx           = &parsed,
+        .writeSettings = wifi_setup_write_settings,
+        .deleteFile    = wifi_setup_delete_file,
+        .restartNeeded = wifi_setup_restart_needed,
+        .message       = wifi_setup_message,
+        .rebootOnClick = wifi_setup_reboot,
+        .machineState  = wifi_setup_machine_state,
+    };
+    if (WifiSetupFlow::apply(JobRec::instance(), ports) == WifiSetupFlow::Outcome::RefusedBusy) {
+        log_warn("wifi_setup.txt: not applied while the machine is busy; reinsert the card when idle");
         return;  // file preserved
     }
-
-    // Write credentials to NVS
-    if (is_join) {
-        WebUI::wifi_sta_ssid->setStringValue(ssid_val);
-        WebUI::wifi_sta_password->setStringValue(pass_val);
-        log_info("WiFi STA credentials updated from wifi_setup.txt");
-        if (!config_controls_mode) {
-            WebUI::wifi_mode->setStringValue((char*)"STA>AP");
-            log_info("WiFi mode set to Fallback");
-        }
-    } else if (is_hotspot) {
-        WebUI::wifi_ap_ssid->setStringValue(ssid_val);
-        WebUI::wifi_ap_password->setStringValue(pass_val);
-        log_info("WiFi AP credentials updated from wifi_setup.txt");
-        if (!config_controls_mode) {
-            WebUI::wifi_mode->setStringValue((char*)"AP");
-            log_info("WiFi mode set to AP");
-        }
-    } else if (is_off) {
-        if (!config_controls_mode) {
-            // Save current mode for restore-on-toggle before turning off
-            int8_t currentMode = WebUI::wifi_mode->get();
-            if (currentMode != 0 && currentMode != WebUI::wifi_on_mode->get()) {
-                const char* modeStr = "STA>AP";  // default
-                switch (currentMode) {
-                    case 1: modeStr = "STA"; break;
-                    case 2: modeStr = "AP"; break;
-                    case 3: modeStr = "STA>AP"; break;
-                }
-                WebUI::wifi_on_mode->setStringValue((char*)modeStr);
-            }
-            WebUI::wifi_mode->setStringValue((char*)"Off");
-            log_info("WiFi mode set to Off");
-        }
-    }
-
-    if (has_hostname) {
-        // Log the value only if the hostname setting's checker accepted it
-        // (letters, digits and '-'), never raw card text.
-        if (WebUI::wifi_hostname->setStringValue(hostname_val) == Error::Ok) {
-            log_info("WiFi hostname set from wifi_setup.txt: " << hostname_val);
-        } else {
-            log_warn("wifi_setup.txt: hostname not accepted");
-        }
-    }
-
-    // Delete the file
-    std::error_code remove_ec;
-    if (fsmut::remove(WIFI_SETUP_PATH, remove_ec) && !remove_ec) {
-        log_info("wifi_setup.txt deleted from SD card");
-    } else if (fsmut::refused(remove_ec)) {
-        log_warn("Failed to delete wifi_setup.txt: pinned for a job or reservations full");  // spec 8.3
-    } else {
-        log_warn("Failed to delete wifi_setup.txt");
-    }
-
-    // Special case: mode off and config already has WiFi off
-    if (is_off && config->_wifiMode == 0) {
-        wifi_setup_oled_msg("Wi-Fi is already disabled by config.");
-        return;  // no restart needed
-    }
-
-    // Show appropriate message and reboot on click
-    if (is_off) {
-        if (config_controls_mode) {
-            wifi_setup_oled_msg("Wi-Fi off requested, but mode is locked by config. Click to restart.");
-        } else {
-            wifi_setup_oled_msg("Wi-Fi set to off. Click to restart.");
-        }
-    } else if (config->_wifiMode == 0) {
-        wifi_setup_oled_msg("Wi-Fi credentials saved. Wi-Fi is disabled by config. Click to restart.");
-    } else if (config_controls_mode) {
-        // Check if credentials match the enforced mode
-        bool mode_matches = (is_join && (config->_wifiMode == 1 || config->_wifiMode == 3)) ||
-                           (is_hotspot && (config->_wifiMode == 2 || config->_wifiMode == 3));
-        if (mode_matches) {
-            wifi_setup_oled_msg("Wi-Fi credentials updated. Click to restart.");
-        } else {
-            if (is_join) {
-                wifi_setup_oled_msg("STA credentials saved (config uses AP). Click to restart.");
-            } else {
-                wifi_setup_oled_msg("AP credentials saved (config uses STA). Click to restart.");
-            }
-        }
-    } else {
-        // Config -1, join or hotspot
-        if (is_join) {
-            wifi_setup_oled_msg("Wi-Fi network credentials updated. Click to restart.");
-        } else {
-            wifi_setup_oled_msg("Wi-Fi hotspot credentials updated. Click to restart.");
-        }
-    }
-
-    reboot_on_click();
+    // Only AppliedNoRestart returns on the device (Restarting reboots inside apply).
+    wifi_setup_oled_msg("Wi-Fi is already disabled by config.");
 }
 
 #else

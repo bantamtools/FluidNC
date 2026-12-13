@@ -13,20 +13,23 @@ namespace SDMenu {
 using sdfiles::EntryId;
 using sdfiles::kInvalidEntry;
 using sdfiles::kRootParent;
-using sdfiles::kCompletionPrefix;
-using sdfiles::kCompletionPrefixLen;
 
-// Strips the leading checkmark prefix from a basename component if present.
-// Advances `start` and decrements `len` past the prefix bytes. Returns true
-// when the prefix was present (the component carried the completion mark).
-static bool stripCompletionInPlace(const char*& start, size_t& len) {
-    if (len >= kCompletionPrefixLen &&
-        std::memcmp(start, kCompletionPrefix, kCompletionPrefixLen) == 0) {
-        start += kCompletionPrefixLen;
-        len   -= kCompletionPrefixLen;
-        return true;
+// Strips a leading mark (✓ or ✗) from a path component if present. Advances `start`
+// and decrements `len` past its bytes, and returns its kind (None when absent).
+MarkKind stripMarkInPlace(const char*& start, size_t& len) {
+    MarkKind m = MarkKind::None;
+    if (len >= kMarkLen) {
+        if (std::memcmp(start, kDoneMark, kMarkLen) == 0) {
+            m = MarkKind::Done;
+        } else if (std::memcmp(start, kSkipMark, kMarkLen) == 0) {
+            m = MarkKind::Skipped;
+        }
     }
-    return false;
+    if (m != MarkKind::None) {
+        start += kMarkLen;
+        len -= kMarkLen;
+    }
+    return m;
 }
 
 EntryId resolvePath(const sdfiles::SDFileTable& t, const char* path) {
@@ -50,14 +53,14 @@ EntryId resolvePath(const sdfiles::SDFileTable& t, const char* path) {
         }
         const char* compStart = p;
         size_t      compLen   = componentLen;
-        bool hadCheckmark = stripCompletionInPlace(compStart, compLen);
+        const MarkKind kind = stripMarkInPlace(compStart, compLen);
         // findChild takes a NUL-terminated C string; copy the component into a
         // small stack buffer (basenames are bounded by kMaxNameLen = 255).
         if (compLen > sdfiles::kMaxNameLen) return kInvalidEntry;
         char buf[sdfiles::kMaxNameLen + 1];
         std::memcpy(buf, compStart, compLen);
         buf[compLen] = '\0';
-        EntryId next = t.findChild(cur, buf, hadCheckmark);
+        EntryId next = t.findChild(cur, buf, kind);
         if (next == kInvalidEntry) return kInvalidEntry;
         cur = next;
         p = (*end == '\0') ? end : end + 1;

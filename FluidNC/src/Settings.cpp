@@ -34,7 +34,7 @@ Word::Word(type_t type, permissions_t permissions, const char* description, cons
 Command::Command(
     const char* description, type_t type, permissions_t permissions, const char* grblName, const char* fullName, bool (*cmdChecker)()) :
     Word(type, permissions, description, grblName, fullName),
-    _cmdChecker(cmdChecker) {
+    _cmdChecker(cmdChecker), _slotEntry(SlotClass::find(fullName)) {
     List.insert(List.begin(), this);
 }
 
@@ -427,9 +427,12 @@ void EnumSetting::addWebui(WebUI::JSONencoder* j) {
     j->end_object();
 }
 
-Error UserCommand::action(char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
+Error UserCommand::action(char* value, WebUI::AuthenticationLevel auth_level, Channel& out, const JobRec::SlotClaim& claim) {
     if (_cmdChecker && _cmdChecker()) {
         return Error::IdleError;
+    }
+    if (_claimedAction) {
+        return _claimedAction((const char*)value, auth_level, out, claim);
     }
     return _action((const char*)value, auth_level, out);
 };

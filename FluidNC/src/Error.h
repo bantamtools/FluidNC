@@ -79,6 +79,9 @@ enum class Error : uint8_t {
     ConfigurationInvalid        = 152,
     UploadFailed                = 160,
     DownloadFailed              = 161,
+    JobIdConflict               = 170,  // $Job/Start: the ID was used for another job (spec 4.1)
+    BootChanged                 = 171,  // $Job/Start: the baseline is from an earlier power-on
+    HistoryUnavailable          = 172,  // $Job/Start: an ID admitted since the baseline may be forgotten
 };
 
 const char* errorString(Error errorNumber);

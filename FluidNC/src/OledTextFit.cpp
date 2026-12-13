@@ -49,6 +49,10 @@ char font_table_lookup(FontLookupState& state, uint8_t ch) {
         prev3 = prev2 = prev1 = 0;
         return (char)0x83;  // ✓ U+2713
     }
+    if (prev2 == 0xE2 && prev1 == 0x9C && ch == 0x97) {
+        prev3 = prev2 = prev1 = 0;
+        return (char)0x85;  // ✗ U+2717
+    }
 
     // Mapped 4-byte: 🛜 U+1F6DC (F0 9F 9B 9C) -> 0x84
     if (prev3 == 0xF0 && prev2 == 0x9F && prev1 == 0x9B && ch == 0x9C) {

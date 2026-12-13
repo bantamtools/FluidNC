@@ -8,8 +8,12 @@
 #include "Limits.h"
 
 void Channel::flushRx() {
-    _linelen   = 0;
-    _lastWasCR = false;
+    // The line being collected goes too, in the line editor as well on the
+    // channels that have one (USB, UART, Bluetooth): a partial line must not
+    // survive a reset (Ctrl-X) and prefix the next one.
+    discardPartialLine();
+    _ingress.reset();
+    takeLineOverflow();  // the flag belongs to input this flush discards
     lockInput();  // ( Stage 2 / M4) no-op except WSChannel (wifi_task push vs this drain)
     while (_queue.size()) {
         _queue.pop();
@@ -29,16 +33,14 @@ bool Channel::lineComplete(char* line, char ch) {
             _lastWasCR = false;
             return false;
         }
-        // if (_discarding) {
-        //     _linelen = 0;
-        //     _discarding = false;
-        //     return nullptr;
-        // }
-
         // Return the complete line
         _line[_linelen] = '\0';
         strcpy(line, _line);
         _linelen = 0;
+        if (_lineOverflowing) {
+            _lineOverflow.store(true);
+            _lineOverflowing = false;
+        }
         return true;
     }
     _lastWasCR = ch == '\r';
@@ -47,6 +49,10 @@ bool Channel::lineComplete(char* line, char ch) {
         _line[_linelen] = '\0';
         strcpy(line, _line);
         _linelen = 0;
+        if (_lineOverflowing) {
+            _lineOverflow.store(true);
+            _lineOverflowing = false;
+        }
         return true;
     }
     if (ch == '\b') {
@@ -59,10 +65,8 @@ bool Channel::lineComplete(char* line, char ch) {
     if (_linelen < (Channel::maxLine - 1)) {
         _line[_linelen++] = ch;
     } else {
-        //  report_status_message(Error::Overflow, this);
-        // _linelen = 0;
-        // Probably should discard the rest of the line too.
-        // _discarding = true;
+        // Drop the byte and remember; the line is refused whole at its terminator.
+        _lineOverflowing = true;
     }
     return false;
 }
@@ -133,6 +137,13 @@ void Channel::autoReport() {
 
 Channel* Channel::pollLine(char* line) {
     handle();
+    if (line && _ingress.takeEmptyPending()) {
+        // A queue loss swallowed a terminator: refuse the line with an empty one.
+        line[0] = '\0';
+        _ingress.takeLost();
+        _lineOverflow.store(true);
+        return this;
+    }
     while (1) {
         int ch;
         // ( Stage 2 / M4) size()+front()+pop() must be ONE critical section vs a
@@ -155,29 +166,62 @@ Channel* Channel::pollLine(char* line) {
         if (ch < 0) {
             break;
         }
-        // Dispatch realtime commands only at command boundaries (lineEmpty())
-        // so that bytes in the realtime range that appear inside a line-based
-        // command (for example UTF-8 sequences in a filename, or ? / ! / ~ in
-        // a gcode comment) become line content instead of firing unintended
-        // handlers.  Ctrl-X (Reset / E-stop) is carved out and dispatched
-        // regardless of line state so emergency stop remains instant.
-        if ((lineEmpty() || ch == 0x18) && realtimeOkay(ch) && is_realtime_command(ch)) {
-            execute_realtime_command(static_cast<Cmd>(ch), *this);
-            continue;
+        // A byte from read(), or from a queue filled by another task, has not been
+        // classified yet.  Realtime bytes act only at line start (Ctrl-X always).
+        // realtimeOkay() is asked only about a byte that would act: on a line
+        // editing channel it echoes ("[Feedhold]" and the like).
+        if (!got || _queueFromOutside) {
+            IngressKind kind = _ingress.classify(
+                uint8_t(ch), is_realtime_command(uint8_t(ch)), [this](uint8_t c) { return realtimeOkay(char(c)); }, got);
+            if (kind == IngressKind::Realtime) {
+                execute_realtime_command(static_cast<Cmd>(ch), *this);
+                continue;
+            }
+            if (kind == IngressKind::Drop) {
+                continue;
+            }
+            if (kind == IngressKind::Refused) {
+                // A refused WebSocket frame's marker (WSChannel::push): drop the
+                // partial line and refuse an empty one, one error:11 per frame,
+                // in order.  Only popped when line is non-null.
+                discardPartialLine();
+                line[0] = '\0';
+                _lineOverflow.store(true);
+                return this;
+            }
         }
         if (!line) {
             // If we are not able to handle a line we save the character
             // until later. ( Stage 2 / M4) lock vs a concurrent wifi_task push.
             // (review F1) never let a _queue.push() bad_alloc escape portENTER_CRITICAL
             // (would leak the spinlock with core-0 IRQs off -> hard hang).
+            bool lost = false;
             lockInput();
             try {
                 _queue.push(uint8_t(ch));
-            } catch (...) {}
+            } catch (...) {
+                lost = true;
+                try {
+                    while (_queue.size()) {
+                        _queue.pop();
+                    }
+                } catch (...) {}
+            }
             unlockInput();
+            if (lost) {
+                // Bytes were lost: discard the partial line.  The rest of it is
+                // dropped up to its terminator, which completes an empty line that
+                // carries the one error:11.  If the lost byte was itself the
+                // terminator, that empty line is delivered by the next pollLine.
+                discardPartialLine();
+                _ingress.onQueueLoss(ch == '\r' || ch == '\n');
+            }
             continue;
         }
-        if (line && lineComplete(line, ch)) {
+        if (lineComplete(line, ch)) {
+            if (_ingress.takeLost()) {
+                _lineOverflow.store(true);
+            }
             return this;
         }
     }

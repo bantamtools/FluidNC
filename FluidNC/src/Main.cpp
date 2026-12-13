@@ -32,6 +32,7 @@
 #    include "OLED.h"
 #    include "WifiSetupFile.h"
 #    include "Pairing/PairingService.h"
+#    include "HashFS.h"
 #    ifdef ENABLE_WIFI
 #        include "WebUI/WSChannel.h"  // WSChannels::noteAuthChange
 #        include "WebUI/ApiV2.h"      // ApiV2::installIssuerCheck
@@ -342,6 +343,10 @@ void setup() {
     // WebSocket and telnet servers that WiFi brings up below. Unconditional,
     // so it also runs with Wi-Fi off. Needs settings (Sta/SSID) loaded.
     Pairing::service().begin();
+    // The LocalFS hashes (the config's sha256 and the model in info and $Api/Info) are built here,
+    // once, whatever the Wi-Fi mode, before the Wi-Fi bring-up (Web_Server::begin's mDNS TXT needs
+    // them). LocalFS was mounted at the top of setup().
+    HashFS::hash_all();
 #    ifdef ENABLE_WIFI
     // Spec 4.7. Registered here: after begin() (the store is loaded) and
     // before the Wi-Fi bring-up below and start_polling (protocol_main_loop),

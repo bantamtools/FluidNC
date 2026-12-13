@@ -25,7 +25,7 @@ struct FontLookupState {
 
 // Maps the next byte of a UTF-8 string to a glyph code in the OLED font.
 // ASCII passes through; Latin-1 (C2/C3 lead bytes) maps to its code point;
-// ←, →, ◀, ˣ, ✓ and 🛜 map to the font's custom slots 0x7F-0x84. Returns 0
+// ←, →, ◀, ˣ, ✓, 🛜 and ✗ map to the font's custom slots 0x7F-0x85. Returns 0
 // for a byte inside a multi-byte sequence and for characters the font lacks.
 char font_table_lookup(FontLookupState& state, uint8_t ch);
 

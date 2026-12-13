@@ -60,6 +60,16 @@ namespace WebUI {
         // from ApiV2's resetUpload (destructors and the out-of-memory recovery).
         static void     endUploadScope(bool commit) noexcept;
 
+        // The upload's slot claim (spec 2.8), one HTTP request at a time.
+        // claimUpload: at START, a Request/Upload claim; true when held (also
+        // when this request's earlier file part already holds it). ApiV2 calls
+        // it at its START too. finishUploadRequest: the request is over, the
+        // claim is set done (sweepAfterRequest after every handleClient(),
+        // dropRequest, Web_Server::end and ApiV2's resetUpload).
+        static bool     claimUpload();
+        static void     finishUploadRequest() noexcept;
+        static bool     uploadHoldsClaim();
+
         ~Web_Server();
 
     private:
@@ -115,15 +125,22 @@ namespace WebUI {
         static void recoverFromRequestFault();
         static void dropRequest(const char* warning);  // warning: a string literal (queued without copying)
         static void sweepAfterRequest();
-        static void parkUploadFile();
-        static bool removeParkedUpload();
+        // Every end of an upload (spec 2.8). Closes the open file, then runs
+        // the one guarded step (UploadCleanup::withCardUnchanged): Keep runs
+        // none, Commit puts a signed upload's verified part file in place,
+        // Remove removes the file. Then the bookkeeping outside the media
+        // lock, the write scope's end (kept on a v2 Keep, for handleFiles'
+        // cache entry) and the open record cleared. The claim is not released
+        // here. Never throws: it runs inside the out-of-memory unwind.
+        // holdScope (Keep only, the v2 success): the write scope stays held.
+        enum class UploadEnd : uint8_t { Keep, Commit, Remove };
+        static void endUpload(UploadEnd how, bool holdScope = false) noexcept;
         static void uploadWrite(uint8_t* buffer, size_t length);
         static void uploadEnd(size_t filesize);
         // false when closeChecked() failed (spec 8.1). keepScope (the v2 upload):
         // on success the write scope stays held for the cache publication, which
         // ends it with endUploadScope(true); on failure it is released here as before.
         static bool uploadEndChecked(size_t filesize, bool keepScope = false);
-        static void removeFailedUploadFile(const std::filesystem::path& filepath);
         static bool commitUploadPart(std::string& pathname);
         // The last upload start was refused as busy (409): a job holds the card or
         // pins the target file (spec 5.6, 8.3). For ApiV2's busy reply.

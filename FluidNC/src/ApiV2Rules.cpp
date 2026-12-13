@@ -7,6 +7,7 @@
 #include "FileStreamRules.h"    // isReservedScratchName: ".part" names are firmware scratch
 #include "UploadMemoryRules.h"  //  R3.6
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -692,7 +693,9 @@ StartDecision decideStart(const StartSnapshot& s) {
     if (s.seen == JobRec::Seen::SameDigest) {
         return reply(Code::HistoryUnavailable);
     }
-    if (s.seen == JobRec::Seen::OtherDigest) {
+    // Another digest, or the ID a USB job used (ruling 7: an API digest and a USB one are never
+    // compared): another job's ID.
+    if (s.seen == JobRec::Seen::OtherDigest || s.seen == JobRec::Seen::OtherOrigin) {
         return reply(Code::IdConflict);
     }
     // Row 4: an unknown id with a saturated set may be an evicted one, unless
@@ -714,7 +717,7 @@ StartDecision decideStart(const StartSnapshot& s) {
         return reply(Code::HistoryUnavailable);
     }
     // Row 3 proceeds to the machine checks.
-    if (s.non_terminal_exists) {
+    if (s.slot_busy) {
         return reply(Code::Busy, JobRef::Current);
     }
     // Unlock rule (ledger M50). STAGE 0 ONLY (ledger M50, lead decision H1,
@@ -747,8 +750,57 @@ LookupAction decideJobLookup(bool found, JobRec::Seen seen, bool ids_saturated) 
     return (seen != JobRec::Seen::Unknown || ids_saturated) ? LookupAction::HistoryUnavailable : LookupAction::UnknownJob;
 }
 
+JobQuery decideJobQuery(int tokenCount, int idCount) {
+    if (tokenCount > 0 && idCount > 0) {
+        return JobQuery::Both;
+    }
+    if (tokenCount > 0) {
+        return tokenCount > 1 ? JobQuery::TokenRepeated : JobQuery::ByToken;
+    }
+    if (idCount > 0) {
+        return idCount > 1 ? JobQuery::IdRepeated : JobQuery::ById;
+    }
+    return JobQuery::Current;
+}
+
+TokenLookup decideTokenLookup(bool parsed, JobRec::SeqFind f) {
+    if (!parsed) {
+        return { Code::BadRequest, kDetailNotAToken };
+    }
+    switch (f) {
+        case JobRec::SeqFind::Found:
+            return { Code::Ok, nullptr };
+        case JobRec::SeqFind::OtherBoot:
+            return { Code::UnknownJob, kDetailEarlierBoot };
+        case JobRec::SeqFind::NotIssued:
+            return { Code::UnknownJob, kDetailUnknownToken };
+        case JobRec::SeqFind::Evicted:
+            break;
+    }
+    return { Code::HistoryUnavailable, kDetailHistoryUnavailable };
+}
+
+bool wholeQueryArg(const char* s, size_t len) {
+    return s != nullptr && strnlen(s, len + 1) == len;
+}
+
+TokenLookup lookupJobByToken(const JobRec::Machine& m, const char* token, size_t len, JobRec::Record& out) {
+    uint64_t   boot   = 0;
+    uint32_t   seq    = 0;
+    const bool parsed = wholeQueryArg(token, len) && parseToken(token, boot, seq);
+    return decideTokenLookup(parsed, parsed ? m.findBySeq(boot, seq, out) : JobRec::SeqFind::NotIssued);
+}
+
+bool snapshotStartRecord(const JobRec::Machine& m, JobRec::Record& out, bool& unlock_eligible) {
+    bool       armed = false;
+    const bool have  = m.current(out, armed);  // the record and the arming in one critical section
+    unlock_eligible  = have && armed && unlockEligible(out);
+    return have;
+}
+
 bool unlockEligible(const JobRec::Record& r) {
-    return static_cast<JobRec::State>(r.state) == JobRec::State::Cancelled &&
+    return static_cast<JobRec::Origin>(r.origin) == JobRec::Origin::Api &&
+           static_cast<JobRec::State>(r.state) == JobRec::State::Cancelled &&
            static_cast<JobRec::CancelOrigin>(r.cancel_origin) == JobRec::CancelOrigin::Api &&
            (r.alarm == JobRec::kAlarmAbortCycle || r.alarm == JobRec::kAlarmHomingFailReset);
 }
@@ -794,7 +846,7 @@ private:
     const Lock* _l;
 };
 
-void UploadCache::insert(const char* path, uint32_t size, const uint8_t sha[32], uint32_t epoch, uint32_t admissions_at_insert) {
+void UploadCache::insert(const char* path, uint32_t size, const uint8_t sha[32], uint32_t epoch, uint32_t newest_seq_at_insert) {
     if (!validTargetName(path) || sha == nullptr) {
         return;
     }
@@ -821,11 +873,11 @@ void UploadCache::insert(const char* path, uint32_t size, const uint8_t sha[32],
     slot->epoch = epoch;
     slot->seq   = ++_seq;
     slot->used  = false;  // a new verified upload: no start has used it (Amendment D12)
-    slot->admissions_at_insert = admissions_at_insert;
+    slot->newest_seq_at_insert = newest_seq_at_insert;
 }
 
 bool UploadCache::lookup(const char* path, uint32_t size, const uint8_t sha[32], uint32_t epoch, uint32_t* cached_size,
-                         bool* used_out, uint32_t* admissions_out) const {
+                         bool* used_out, uint32_t* newest_seq_out) const {
     if (path == nullptr || sha == nullptr) {
         return false;
     }
@@ -840,8 +892,8 @@ bool UploadCache::lookup(const char* path, uint32_t size, const uint8_t sha[32],
     if (used_out != nullptr) {
         *used_out = _e[i].used;
     }
-    if (admissions_out != nullptr) {
-        *admissions_out = _e[i].admissions_at_insert;
+    if (newest_seq_out != nullptr) {
+        *newest_seq_out = _e[i].newest_seq_at_insert;
     }
     return true;
 }
@@ -924,7 +976,13 @@ StartClaim claimStartProof(UploadCache& c, const StartBody& b, uint32_t media_ge
     const bool claimed = c.claim(b.path, b.size, b.sha256, media_gen);
     // Not saturated: the flag is not consulted (row 3 as first written), so a
     // failed claim is no refusal; a dropped entry is caught at apiAccept by
-    // the mutation epoch its invalidation moved.
+    // the mutation epoch its invalidation moved. `ids_saturated` is the
+    // snapshot's: a USB install on the protocol task may saturate the set
+    // since. That is safe: unsaturated and Unknown at the snapshot proved the
+    // id never admitted this power-on (the used flag and freshness only stand
+    // in for memory lost after saturation), and apiAccept's locked id
+    // re-check refuses an install of the id since
+    // (UsbStart.saturationBetweenTheApiSnapshotAndTheClaimIsHarmless).
     return { ids_saturated && !claimed, claimed };
 }
 
@@ -933,10 +991,10 @@ void fillStartCacheProof(StartSnapshot& s, const UploadCache& c, const StartBody
     const bool blind_before = src.blind();
     uint32_t   cached       = 0;
     bool       used         = true;
-    uint32_t   inserted_at  = 0;
-    s.cache_hit             = c.lookup(b.path, b.size, b.sha256, media_gen, &cached, &used, &inserted_at);
+    uint32_t   newest_seq   = 0;
+    s.cache_hit             = c.lookup(b.path, b.size, b.sha256, media_gen, &cached, &used, &newest_seq);
     s.cache_unused          = s.cache_hit && !used;
-    s.cache_fresh           = s.cache_hit && inserted_at >= forgotten_through;
+    s.cache_fresh           = s.cache_hit && newest_seq >= forgotten_through;
     s.file_size_matches     = s.cache_hit && src.file_size_is(b.path, cached);
     // Spec 6.2 (PR3 review): the poller may process a card change or a blind
     // period between the media_gen read and here. Re-read both after the
@@ -968,11 +1026,12 @@ void StartClaimGuard::release() noexcept {
     }
 }
 
-JobRec::AcceptResult apiAcceptClaimed(StartClaimGuard& g, JobRec::Machine& m, const JobRec::ApiStart& start, bool machine_idle,
+JobRec::AcceptResult apiAcceptClaimed(const JobRec::SlotClaim& slot, StartClaimGuard& g, JobRec::Machine& m,
+                                      const JobRec::ApiStart& start, const JobRec::LaunchSpec& launch, bool machine_idle,
                                       JobRec::Admission& out, JobRec::Record* snapshot) {
     // JobRec's critical section is entered and left inside apiAccept, and the
     // cache's inside claim/unclaim: the two never nest.
-    const JobRec::AcceptResult r = m.apiAccept(start, machine_idle, out, snapshot);
+    const JobRec::AcceptResult r = m.apiAccept(slot, start, launch, machine_idle, out, snapshot);
     if (r == JobRec::AcceptResult::Accepted) {
         g.disarm();
     } else {
@@ -1014,7 +1073,7 @@ Code decideUploadStart(const UploadSnapshot& s) {
     // reading predicts the same; not yet confirmed. Open question Q-D3-1 (lead
     // and d4); pinned by ApiV2RulesTest.uploadInPostCancelAlarmIsBusy. Do not
     // widen here.
-    if (s.machine != MachineState::Idle || s.non_terminal_exists) {
+    if (s.machine != MachineState::Idle || s.slot_busy) {
         return Code::Busy;
     }
     if (static_cast<uint64_t>(s.size) > s.sd_free_bytes) {
@@ -1080,7 +1139,6 @@ void fillControlSnapshot(ControlSnapshot& s, bool token_found, const JobRec::Rec
     s.token_terminal = token_found && JobRec::isTerminal(static_cast<JobRec::State>(token_rec.state));
     s.live_exists    = live_exists;
     s.token_is_live  = token_found && live_exists && !s.token_terminal && strcmp(token_rec.token, live.token) == 0;
-    s.live_is_api        = live_exists && static_cast<JobRec::Origin>(live.origin) == JobRec::Origin::Api;
     s.live_state         = live_exists ? live.state : static_cast<int8_t>(JobRec::State::None);
     s.live_api_resumable = live_exists && live.api_resumable != 0;
 }
@@ -1094,8 +1152,8 @@ ControlDecision decideControl(Control c, const ControlSnapshot& s) {
         return controlReply(Code::BadRequest, r);
     }
     if (!s.token_found) {
-        // Spec 4.4: an unknown token may belong to an evicted record.
-        return controlReply(s.token_maybe_evicted ? Code::HistoryUnavailable : Code::UnknownJob, r);
+        // Spec 3.2, the sequence rule: only a token issued this boot whose record left the ring is 409.
+        return controlReply(s.token_find == JobRec::SeqFind::Evicted ? Code::HistoryUnavailable : Code::UnknownJob, r);
     }
     // Currency (M56). A terminal record of this boot (RAM only: nothing of an
     // earlier boot is kept): cancel is a safe retry, pause and resume
@@ -1109,10 +1167,8 @@ ControlDecision decideControl(Control c, const ControlSnapshot& s) {
     if (!s.token_is_live) {
         return controlReply(Code::NotCurrent, r, s.live_exists ? JobRef::Current : JobRef::Omit);
     }
-    // Increment 1: control of foreign jobs is the  follow-up.
-    if (!s.live_is_api) {
-        return controlReply(Code::NotOwner, r);
-    }
+    // Spec 3.1: the live record is controlled by its token whatever its origin (API, USB, menu
+    // or [ESP220]); nothing answers not_owner.
     const auto st = static_cast<JobRec::State>(s.live_state);
     switch (c) {
         case Control::Cancel:
@@ -1149,11 +1205,22 @@ ControlDecision decideControl(Control c, const ControlSnapshot& s) {
 
 void snapshotControl(const JobRec::Machine& m, const char* token, ControlSnapshot& s, JobRec::Record& token_rec,
                      JobRec::Record& live) {
-    const bool found       = token != nullptr && m.findByToken(token, token_rec);
-    const bool live_exists = m.current(live) && !JobRec::isTerminal(static_cast<JobRec::State>(live.state));
-    fillControlSnapshot(s, found, token_rec, live_exists, live);
-    // Spec 4.4: an unknown token may name an evicted record.
-    s.token_maybe_evicted = m.idsSaturated() || m.ringEvicted();
+    // Spec 3.2, the sequence rule: the token's boot and seq decide, as for the read
+    // (lookupJobByToken). A null token (the body failed) is NotIssued; decideControl has
+    // already answered 400 for it.
+    uint64_t boot = 0;
+    uint32_t seq  = 0;
+    s.token_find  = token != nullptr && parseToken(token, boot, seq) ? m.findBySeq(boot, seq, token_rec)
+                                                                     : JobRec::SeqFind::NotIssued;
+    const bool have        = m.current(live);
+    const bool live_exists = have && !JobRec::isTerminal(static_cast<JobRec::State>(live.state));
+    // Two critical sections: the token's job can end between them (takeFinish on the protocol
+    // task, onLineError on the poller). The later read wins, so a job read live in the first and
+    // ended in the second is decided as ended, never as some other job's token.
+    if (s.token_find == JobRec::SeqFind::Found && have && live.seq == token_rec.seq) {
+        std::memcpy(&token_rec, &live, sizeof(JobRec::Record));
+    }
+    fillControlSnapshot(s, s.token_find == JobRec::SeqFind::Found, token_rec, live_exists, live);
 }
 
 namespace {
@@ -1251,8 +1318,12 @@ ControlEffect confirmQueuedEffect(const JobRec::Machine& m, const QueuedControl&
                        : ControlEffect::None;
         case ControlEffect::ClearPendingRun:
             return m.confirmControlEffect(q.gate, q.token, JobRec::State::Cancelled) ? q.effect : ControlEffect::None;
+        case ControlEffect::CycleStart:
+            // No gate (see runQueuedControl), but the record is read again: an operator may have
+            // joined the hold since the decision (the latch), or the job left Paused.
+            return m.confirmResume(q.token) ? q.effect : ControlEffect::None;
         default:
-            return q.effect;  // CycleStart (no gate) and None
+            return q.effect;  // None
     }
 }
 
@@ -1437,6 +1508,8 @@ const char* originName(int8_t o) {
             return "legacy";
         case JobRec::Origin::Menu:
             return "menu";
+        case JobRec::Origin::Usb:
+            return "usb";
     }
     return nullptr;
 }
@@ -1508,18 +1581,14 @@ void encodeJob(Out& o, const JobRec::Record* r) {
         putNull(o);
         return;
     }
-    const JobRec::State st    = static_cast<JobRec::State>(r->state);
-    const bool          isApi = static_cast<JobRec::Origin>(r->origin) == JobRec::Origin::Api;
+    const JobRec::State st = static_cast<JobRec::State>(r->state);
 
     put(o, "{", 1);
     putKey(o, "token", true);
     putStr(o, r->token, sizeof(r->token) - 1);
     putKey(o, "client_job_id");
-    if (isApi) {
-        putStrOrNull(o, r->client_job_id, sizeof(r->client_job_id) - 1);
-    } else {
-        putNull(o);
-    }
+    // PR 7 ruling 11: any origin's; only apiAccept and admitUsb set one.
+    putStrOrNull(o, r->client_job_id, sizeof(r->client_job_id) - 1);
     putKey(o, "origin");
     putName(o, originName(r->origin));
     putKey(o, "path");
@@ -1669,10 +1738,92 @@ void encodeError(Out& o, Code c, Route route, int32_t fw_error_or_min, const cha
     put(o, "}", 1);
 }
 
+namespace {
+
+    // A read's error body (WebUI's replyError for Route::Job, JobRef::Omit): no job, no
+    // machine_state; the history member only where encodeError writes one. Returns its status.
+    int jobReadError(Out& o, Code c, const char* detail, const History& h) {
+        encodeError(o, c, Route::Job, kNoFwError, detail, nullptr, false, nullptr, &h);
+        return errorInfo(c, Route::Job).http;
+    }
+
+}  // namespace
+
+int encodeJobRead(Out& o, const JobRec::Machine& m, JobQuery q, const char* arg, size_t len, const char* machine_state, const History& h,
+                  JobRec::Record& a, JobRec::Record& b) {
+    int status = 200;
+    switch (q) {
+        case JobQuery::Both:
+            status = jobReadError(o, Code::BadRequest, kDetailTokenAndId, h);
+            break;
+        case JobQuery::TokenRepeated:
+            status = jobReadError(o, Code::BadRequest, kDetailNotAToken, h);
+            break;
+        case JobQuery::IdRepeated:
+            status = jobReadError(o, Code::BadRequest, kDetailNotAUuid, h);
+            break;
+        case JobQuery::ByToken: {
+            // Spec 5.1 rows 2-6: the record is written into the caller's `a`.
+            const TokenLookup l = lookupJobByToken(m, arg, len, a);
+            if (l.code == Code::Ok) {
+                encodeEnvelope(o, &a, machine_state, &h);
+            } else {
+                status = jobReadError(o, l.code, l.detail, h);
+            }
+            break;
+        }
+        case JobQuery::ById: {
+            uint8_t u[16];
+            // An embedded NUL is malformed, never the UUID before it.
+            if (!wholeQueryArg(arg, len) || !parseUuid(arg, u)) {
+                status = jobReadError(o, Code::BadRequest, kDetailNotAUuid, h);
+                break;
+            }
+            char canon[37];  // the ring stores the lowercase canonical form
+            snprintf(canon, sizeof(canon), "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x", u[0], u[1], u[2], u[3],
+                     u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+            // Spec 4.4: the record, the seen-ID entry (any entry for the id answers: a lookup
+            // carries no digest) and the saturation, from ONE section, so an install of the id on
+            // another task (a USB job on the protocol task, an API job on wifi_task) never lands
+            // between them and turns a 404 or a 200 into a 409 true at neither instant.
+            const JobRec::IdLookup l = m.lookupClientJobId(canon, a);
+            switch (decideJobLookup(l.found, l.seen, l.saturated)) {
+                case LookupAction::Found:
+                    encodeEnvelope(o, &a, machine_state, &h);
+                    break;
+                case LookupAction::HistoryUnavailable:
+                    status = jobReadError(o, Code::HistoryUnavailable, kDetailHistoryUnavailable, h);
+                    break;
+                case LookupAction::UnknownJob:
+                    status = jobReadError(o, Code::UnknownJob, kDetailUnknownClientJobId, h);
+                    break;
+            }
+            break;
+        }
+        case JobQuery::Current: {
+            const bool have = m.current(b);
+            encodeEnvelope(o, have ? &b : nullptr, machine_state, &h);  // {job:null, machine_state} on an empty ring (M59)
+            break;
+        }
+    }
+    if (o.overflow) {
+        // Ruling 17: WebUI sendOut's 500, here so HTTP and USB send the same bytes. No real reply
+        // overflows the 1 KB (spec 4.8).
+        o.len      = 0;
+        o.overflow = false;
+        if (o.cap > 0) {
+            o.buf[0] = '\0';
+        }
+        encodeError(o, static_cast<Code>(-1), Route::Unknown, kNoFwError, "reply too large", nullptr, false, nullptr, nullptr);
+        status = 500;
+    }
+    return status;
+}
+
 void encodeInfo(Out& o, const InfoFields& f) {
     // Every string is held to kMaxInfoField bytes as escaped (review finding
     // 15): quotes or backslashes in a config string cannot push the reply,
-    // pair_flows and history included, past the reply buffer.
+    // pair_flows and history included, past kInfoCap.
     const size_t m = kMaxInfoField;
     put(o, "{\"proto\":[1,2]");
     putKey(o, "fw");
@@ -1683,7 +1834,7 @@ void encodeInfo(Out& o, const InfoFields& f) {
     putStr(o, (f.model != nullptr && f.model[0] != '\0') ? f.model : "unknown", m, true);
     putKey(o, "dev");
     putStr(o, f.dev, m, true);
-    if (f.enforcing) {
+    if (f.enforcing || f.show_identity) {  // $Api/Info shows the kid in open mode too (spec 7.2)
         putKey(o, "kid");
         putStr(o, f.kid != nullptr ? f.kid : "", m, true);
     } else {
@@ -1702,14 +1853,27 @@ void encodeInfo(Out& o, const InfoFields& f) {
     putKey(o, "sha256");
     putStrOrNull(o, f.cfg_sha256, m, true);
     put(o, "}", 1);
-    put(o, ",\"features\":[]");  // nothing in v2a is optional (plan decision 13)
+    put(o, ",\"features\":[");
+    for (size_t i = 0; i < kFeatureCount; ++i) {
+        if (i > 0) {
+            put(o, ",", 1);
+        }
+        put(o, "\"", 1);
+        put(o, kFeatures[i]);
+        put(o, "\"", 1);
+    }
+    put(o, "]", 1);
     put(o, ",\"dialect\":{\"comments\":");
     putStr(o, f.comments_vocab != nullptr ? f.comments_vocab : kCommentVocabVersion, m, true);
     put(o, ",\"gcode\":\"fluidnc-2.10\"}");
     put(o, ",\"limits\":{\"max_path\":");
     putInt(o, kMaxPathInfo);
     putKey(o, "sd_free_bytes");
-    putU64(o, f.sd_free_bytes);
+    if (f.sd_free_known) {
+        putU64(o, f.sd_free_bytes);
+    } else {
+        put(o, "null");  // ruling 7: $Api/Info did not read the card
+    }
     putKey(o, "ws_port");
     putInt(o, f.ws_port);
     put(o, ",\"http_single_threaded\":1}");
@@ -1717,6 +1881,10 @@ void encodeInfo(Out& o, const InfoFields& f) {
     putInt(o, f.completion_marking ? 1 : 0);
     putKey(o, "api_enabled");
     putInt(o, f.api_enabled ? 1 : 0);
+    if (f.show_identity) {
+        putKey(o, "verbose_errors");
+        putInt(o, f.verbose_errors ? 1 : 0);
+    }
     if (f.enforcing) {
         put(o, ",\"auth\":\"bts1\",\"pair_open\":");
         put(o, f.pair_open ? "true" : "false");
@@ -1770,6 +1938,14 @@ bool normalizeHashFsDigest(const char* hashfs, char out[65]) {
     }
     out[64] = '\0';
     return true;
+}
+
+void copyInfoField(char (&dst)[kInfoFieldCopy], const char* src, size_t len) {
+    const size_t n = src == nullptr ? 0 : std::min(len, kInfoFieldCopy - 1);
+    if (n > 0) {
+        memcpy(dst, src, n);
+    }
+    dst[n] = '\0';
 }
 
 const char* resolveModel(const char* profile_id, bool config_hashed) {

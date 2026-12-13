@@ -17,23 +17,26 @@
 // POST /api/v2/files a "second file part" 400, an open upload file was
 // overwritten (and leaked) by the next upload.
 //
-// LocalFS is SoC flash: closing a LittleFS file writes it, and removing one
-// writes it again. An out-of-memory unwind must not allocate, so recovery does
-// not touch a LocalFS file: it parks it, still open, and the file is closed
-// and removed later, once background writes are allowed (Idle, Alarm or
-// ConfigAlarm, no job). An SD file is removed at once.
+// An upload file left open is closed and removed at once, SD or LocalFS (spec
+// 2.8): the upload holds the operation slot, so no job or motion can be running
+// while it writes flash, and nothing is parked.
+#include "../MediaGen.h"    // blind
+#include "../MediaGuard.h"  // underSameCard: the one copy of the same-card rule
+
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <mutex>
 
 namespace UploadCleanup {
 
 enum class OpenFile : uint8_t {
     None,     // no upload file open
-    StopNow,  // an SD file: close and remove it now (Web_Server::uploadStop)
-    Park,     // a LocalFS file: keep it open, untouched, until background writes are allowed
+    StopNow,  // close and remove it now (Web_Server::uploadStop)
 };
 
-constexpr OpenFile openFileAction(bool fileOpen, bool toLocalFs) {
-    return !fileOpen ? OpenFile::None : toLocalFs ? OpenFile::Park : OpenFile::StopNow;
+constexpr OpenFile openFileAction(bool fileOpen) {
+    return fileOpen ? OpenFile::StopNow : OpenFile::None;
 }
 
 // Once a handleClient() call has returned.
@@ -52,27 +55,68 @@ struct AfterRequest {
     bool     clearRefusal;  // s_upload_busy = s_upload_low_memory = false
 };
 
-constexpr AfterRequest afterRequest(bool v2Started, bool fileOpen, bool toLocalFs, bool refusedWithReply) {
-    AfterRequest a { v2Started, openFileAction(fileOpen, toLocalFs), false, refusedWithReply };
+constexpr AfterRequest afterRequest(bool v2Started, bool fileOpen, bool refusedWithReply) {
+    AfterRequest a { v2Started, openFileAction(fileOpen), false, refusedWithReply };
     a.clearStatus = a.resetV2 || a.file != OpenFile::None || a.clearRefusal;
     return a;
 }
 
-// One attempt to close and remove a parked LocalFS file. allowedNow is
-// whether background writes are allowed now (no job running). remove()
-// closes and removes the file; it may throw std::bad_alloc, in which case the
-// file stays parked for the next attempt. True when nothing is parked
-// afterwards.
-template <class Remove>
-bool removeParked(bool parked, bool allowedNow, Remove&& remove) {
-    if (!parked) {
-        return true;
-    }
-    if (!allowedNow) {
+// ---------------------------------------------------------------- the upload's end (spec 2.8, K7)
+
+// The open upload file, recorded at open so its end needs no allocation: the
+// canonical path (e.g. "/sd/a.nc"), whether it is on the SD card, and the
+// media generation (MediaGen::current()) it was opened under. RAM only.
+constexpr size_t kPathMax = 255;
+struct OpenRecord {
+    char     path[kPathMax + 1];
+    bool     active;
+    bool     sd;
+    uint32_t gen;
+};
+
+// At open: copy canonical, sd and gen. False, with the record inactive, when
+// the path does not fit.
+inline bool recordOpen(OpenRecord& r, const char* canonical, bool sd, uint32_t gen) noexcept {
+    size_t n = canonical ? strnlen(canonical, kPathMax + 1) : kPathMax + 1;
+    if (n > kPathMax) {
+        r.active  = false;
+        r.path[0] = '\0';
         return false;
     }
-    remove();
+    memcpy(r.path, canonical, n);
+    r.path[n] = '\0';
+    r.sd      = sd;
+    r.gen     = gen;
+    r.active  = true;
     return true;
+}
+
+enum class CardStep : uint8_t { Ran, SkippedCardChanged, NothingOpen };
+
+// The one guarded step of an upload's end: the cleanup removal, or the signed
+// commit's renames. fn(const char*) -> bool.
+//   !r.active: NothingOpen, without locking and without calling fn.
+//   LocalFS:   fn(r.path), no lock.
+//   SD:        MediaGuard::underSameCard: under `lock` (MediaLock::mutex()),
+//              compare currentGen() with r.gen; a change or
+//              MediaGen::blind() gives SkippedCardChanged without calling fn
+//              (the same name may now be another card's file); otherwise
+//              fn(r.path).
+// Only the comparison and fn run under the lock: log, rehash and
+// sd_files_removed after it returns. `ok` gets fn's result when fn ran. fn
+// gets r.path itself, never a copy.
+template <class Lock, class Gen, class Fn>
+CardStep withCardUnchanged(const OpenRecord& r, Lock& lock, Gen&& currentGen, Fn&& fn, bool& ok) {
+    if (!r.active) {
+        return CardStep::NothingOpen;
+    }
+    if (!r.sd) {
+        ok = fn(static_cast<const char*>(r.path));
+        return CardStep::Ran;
+    }
+    const MediaGuard::Step s = MediaGuard::underSameCard(
+        lock, r.gen, currentGen, [] { return MediaGen::blind(); }, [&] { ok = fn(static_cast<const char*>(r.path)); });
+    return s == MediaGuard::Step::Ran ? CardStep::Ran : CardStep::SkippedCardChanged;
 }
 
 }  // namespace UploadCleanup

@@ -9,6 +9,7 @@
 #include "../Limits.h"         // ambiguousLimit
 #include "../Machine/Axes.h"
 #include "../Machine/MachineConfig.h"  // config
+#include "../JobRecord.h"              // onAlarmEnteredDirectly
 
 #include <cmath>
 
@@ -371,10 +372,10 @@ namespace Machine {
         // config->_stepping->beginLowLatency();
         config->_axes->_homed = true;
 
-        //  If this homing was triggered by a file-run, open the stashed
-        // file deterministically here (protocol task), instead of relying on
-        // the OLED's droppable status-edge observer.
-        protocol_run_pending_file_after_homing();
+        //  If this homing was triggered by a file run, publish its launch for the
+        // protocol loop to open on its next pass. Nothing is opened here: this can run on
+        // wifi_task (a /command [ESP222] pumps realtime events).
+        protocol_on_homing_done();
     }
 
     void Homing::nextCycle() {
@@ -498,6 +499,9 @@ namespace Machine {
         clearRcServoCalibration();
 
         if (!config->_kinematics->canHome(axisMask)) {
+            // An Alarm with no alarm raised (no onAlarm): not an API cancel's, so the next API
+            // start must not clear it.
+            JobRec::instance().onAlarmEnteredDirectly();
             sys.state = State::Alarm;
             return;
         }

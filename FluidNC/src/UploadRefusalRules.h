@@ -18,36 +18,35 @@ namespace UploadRefusalRules {
 bool configDumpAllowed(bool toFile, State s);
 
 // A LocalFS write over HTTP (upload, delete, deletedir, createdir, rename),
-// and applying wifi_setup.txt: only in
-// Idle, Alarm or ConfigAlarm and with no non-terminal job record (a job that
-// is paused, or between moves, still counts as running).
-bool backgroundWriteAllowed(State s, bool jobNonTerminal);
+// and applying wifi_setup.txt: only in Idle, Alarm or ConfigAlarm. A job that
+// is paused, or between moves, is excluded by the operation slot the caller
+// holds, not by this rule.
+bool backgroundWriteAllowed(State s);
 
 // A runtime pairing credential write (owner decision 2026-11-30, "refuse writes
 // unless idle"; boot initialization is exempt): backgroundWriteAllowed (Idle,
-// Alarm or ConfigAlarm, no live job) and no planner block queued. Plain reads,
+// Alarm or ConfigAlarm) and no planner block queued. Plain reads,
 // best effort: motion that starts during or after the check is not interlocked
-// (PROTOCOL.md 11.1). Job and upload exclusion comes from the upload
-// reservation the write holds (JobRecord.h UploadReservation, Pairing/GuardedTx.h).
-bool pairingWriteAllowed(State s, bool jobNonTerminal, bool plannerEmpty);
+// (PROTOCOL.md 11.1). Job and upload exclusion comes from the slot
+// claim the write holds (Pairing/GuardedTx.h).
+bool pairingWriteAllowed(State s, bool plannerEmpty);
 
 // Refuse uploads while a job runs (owner decision 2026-10-02). A file
 // received from a client -- the v1 SD upload (POST /upload) and XModem
 // ($XR / $Xmodem/Receive) -- is accepted only under the same rule as
-// backgroundWriteAllowed: Idle, Alarm or ConfigAlarm and no non-terminal job
-// record. The record covers the Idle moments inside a job (homing before the
-// run, a pause); the state covers the moves draining after end of file and a
+// backgroundWriteAllowed: Idle, Alarm or ConfigAlarm. The slot claim the
+// transfer holds covers the Idle moments inside a job (homing before the run,
+// a pause); the state covers the moves draining after end of file and a
 // streamed job.
-bool uploadAllowed(State s, bool jobNonTerminal);
+bool uploadAllowed(State s);
 
 // One step (start, write, end) of a v1 HTTP upload. Every step is checked, so
 // a job that starts mid-upload also stops it.
 //   Refuse: nothing may run; the upload fails as busy (409).
-//   Run:    run the step (SD or LocalFS). An SD upload also holds the upload
-//           reservation for its whole life (JobRecord.h UploadReservation,
-//           spec 5.6), which refuses a job admission meanwhile.
+//   Run:    run the step (SD or LocalFS). An upload holds the operation slot
+//           for its whole life, which refuses a job admission meanwhile.
 enum class UploadStep : uint8_t { Refuse, Run };
-UploadStep uploadStep(State s, bool jobNonTerminal);
+UploadStep uploadStep(State s);
 
 // A failed v1 upload normally drops the connection (cancelUpload), so the
 // client stops sending. A busy refusal keeps it: the body is read to the end

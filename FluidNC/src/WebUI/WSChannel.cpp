@@ -1,6 +1,7 @@
 // Copyright (c) 2022 Mitch Bradley
 // Use of this source code is governed by a GPLv3 license that can be found in the LICENSE file.
 
+#include "src/LineIngress.h"
 #include "WSChannel.h"
 #include "WifiConfig.h"     //  WiFiConfig::staTxSuspect()
 #include <esp_heap_caps.h>  //  heap attribution at the WS-drop instant
@@ -28,7 +29,9 @@ extern volatile uint8_t g_out_netwrite;
 namespace WebUI {
     class WSChannels;
 
-    WSChannel::WSChannel(WebSocketsServer* server, uint8_t clientNum) : Channel("websocket"), _server(server), _clientNum(clientNum) {}
+    WSChannel::WSChannel(WebSocketsServer* server, uint8_t clientNum) : Channel("websocket"), _server(server), _clientNum(clientNum) {
+        _queueFromOutside = true;
+    }
 
     // Pairing (spec 4.7): a socket opened in open mode (no bound client) stops
     // running input the moment the machine enforces, not when the wifi task
@@ -179,11 +182,15 @@ namespace WebUI {
             return false;
         }
         // ( Stage 2 / M4) Runs on the wifi_task (handleEvent). Lock _queue vs the
-        // poller's pollLine front/pop/size (deque-realloc race). Cap by BOTH the frame
-        // `length` and WS_PUSH_MAX: a BIN frame is not guaranteed NUL-terminated, so the
-        // old NUL-scan could read past the payload; and the cap keeps the core-0 portMUX
-        // critical section bounded. For TEXT (length excludes the NUL) this pushes the
-        // same bytes as the old `!='\0'` loop.
+        // poller's pollLine front/pop/size (deque-realloc race). A frame is bounded by its
+        // `length` (a BIN frame is not guaranteed NUL-terminated); an overlong or
+        // NUL-bearing frame is refused whole (L1): nothing of it is queued but one NUL
+        // marker byte. No accepted frame holds a NUL, so the marker is unambiguous;
+        // when the poller pops it (Channel::pollLine) it discards the partial line and
+        // completes an empty line that carries error:11, one per refused frame, in
+        // order behind the lines queued before it. Nothing here touches the channel's
+        // line state from this task. A queued frame is at most 512 bytes, so the
+        // core-0 portMUX critical section stays bounded.
         //
         // ( Stage 2, review F1) _queue.push() allocates a deque chunk and can throw
         // std::bad_alloc at the  OOM floor. lockInput()=portENTER_CRITICAL is NOT
@@ -191,14 +198,15 @@ namespace WebUI {
         // disabled (HARD HANG) and is uncaught upstream (handleEvent only catches
         // out_of_range) -> abort/reboot. Both are the no-wedge/no-reboot spine. Contain
         // it: always portEXIT_CRITICAL, mark the channel dead, drop the frame.
-        static const size_t WS_PUSH_MAX = 512;
-        char                c;
-        size_t              n = 0;
+        const bool refused = !wsFrameAcceptable(data, length);
         lockInput();
         try {
-            while (n < length && (c = *data++) != '\0' && n < WS_PUSH_MAX) {
-                _queue.push(c);
-                ++n;
+            if (refused) {
+                _queue.push('\0');  // refused-frame marker (LineIngress, IngressKind::Refused)
+            } else {
+                for (size_t n = 0; n < length; ++n) {
+                    _queue.push((char)data[n]);
+                }
             }
         } catch (...) {
             unlockInput();

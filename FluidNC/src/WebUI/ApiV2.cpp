@@ -20,7 +20,7 @@
 #ifdef ENABLE_WIFI
 
 #    include "WebServer.h"    // Web_Server (friend ApiV2), UploadStatus
-#    include "WebSettings.h"  // runFile, git_info_short (Menu.h)
+#    include "WebSettings.h"  // git_info_short (Menu.h)
 
 #    include "../ApiV2Rules.h"
 #    include "../Error.h"
@@ -29,11 +29,14 @@
 #    include "../JobRecord.h"
 #    include "../Logging.h"
 #    include "../Machine/MachineConfig.h"
+#    include "../Configuration/StringLock.h"  // fillInfo copies the config strings under it
 #    include "../MediaGen.h"  // the upload cache key (spec 6.2)
 #    include "../Protocol.h"  // protocol_send_event_checked, apiControlEvent, rtReset
 #    include "../Report.h"    // state_name, git_info
 #    include "../SHA256Hex.h"
 #    include "../ScopedSlot.h"  //  R1c: the v2 error capture
+#    include "../StartFw.h"     // StartFw::start: the API start's step 2 (spec 2.7)
+#    include "../StartPrep.h"   // StartPrep::Outcome, lineError
 #    include "ApiV2Pair.h"
 #    include "../Pairing/HttpGate.h"  // the BTS1 gate every route calls first
 #    include "../Pairing/HttpRules.h"  // minimalInfoJson
@@ -53,6 +56,7 @@
 #    include <esp_system.h>     // esp_efuse_mac_get_default
 #    include <freertos/FreeRTOS.h>  // portMUX_TYPE, the upload cache guard
 
+#    include <algorithm>  // std::min
 #    include <cstdio>
 #    include <cstring>
 #    include <optional>
@@ -77,8 +81,6 @@ namespace WebUI {
         // for an encoder overflow; no new `code` string is minted (ledger 1.3).
         constexpr Code kInternal = static_cast<Code>(-1);
 
-        constexpr size_t kReplyCap = 1024;  // spec 4.8: no reply exceeds 1 KB
-
         WebServer* s_server = nullptr;
 
         // The upload cache's guard (spec 8.2): a portMUX critical section, as
@@ -97,15 +99,17 @@ namespace WebUI {
 
         // Request scratch. Static rather than on the stack: the fnc_wifi task
         // has 6144 bytes (Protocol.cpp:867) and handleClient() is already
-        // deep when a handler runs. About 2.8 KB, one task, one request at a time.
+        // deep when a handler runs. About 3.1 KB, one task, one request at a time.
+        // reply holds info's kInfoCap; every other route writes at most kReplyCap of it (newOut).
         struct Scratch {
-            char                 reply[kReplyCap];
+            char                 reply[ApiV2Rules::kInfoCap];
             ApiV2Rules::FlatJson json;
             Record               a;     // the named record (client_job_id or token)
             Record               b;     // the current record
             ApiV2Rules::History  hist;  // spec 9.2: this request's history (takeHistory)
         };
         Scratch s;
+        static_assert(ApiV2Rules::kInfoCap >= ApiV2Rules::kReplyCap, "s.reply holds every newOut cap");
 
         // One POST /api/v2/files in flight (the server is single-threaded).
         struct Upload {
@@ -123,23 +127,19 @@ namespace WebUI {
         };
         Upload s_up;
 
-        // The upload's reservation of the card (spec 5.6), kept beside s_up
-        // because s_up is cleared with memset. Taken at UPLOAD_FILE_START in
-        // place of the old non-terminal-record check; while it is held no job
-        // is admitted. Engaged only while s_up.started, and dropped with s_up
-        // by resetUpload(), which every end of a v2 upload runs after the
-        // file was closed and cleaned up: handleFiles (StatusReset),
+        // The upload's slot claim (spec 2.8) is Web_Server's (claimUpload),
+        // taken at UPLOAD_FILE_START in place of the old card reservation.
+        // resetUpload() sets it done, which every end of a v2 upload runs
+        // after the file was closed and cleaned up: handleFiles (StatusReset),
         // UPLOAD_FILE_ABORTED (after uploadStop) and abandonUpload() (from
-        // Web_Server's out-of-memory recovery and sweep, after their
-        // uploadStop). A reservation never released would refuse every job
-        // start until reboot.
-        std::optional<JobRec::UploadReservation> s_upReservation;
-
+        // Web_Server's out-of-memory recovery and sweep). The sweep after the
+        // request sets it done as well.
+        //
         // The write scope first (invalidate, then release; a no-op once the
-        // success path committed it), then the card reservation (PR 4 gate R1).
+        // success path committed it), then the claim (PR 4 gate R1).
         void resetUpload() {
             Web_Server::endUploadScope(false);
-            s_upReservation.reset();
+            Web_Server::finishUploadRequest();
             std::memset(&s_up, 0, sizeof(s_up));
         }
 
@@ -246,7 +246,8 @@ namespace WebUI {
         bool queryArg(const char* name, String& out) {
             bool found = false;
             for (int i = 0; i < s_server->args(); ++i) {
-                if (s_server->argName(i) == name) {
+                const String& k = s_server->argName(i);
+                if (Pairing::HttpRules::queryKeyIs(k.c_str(), k.length(), name)) {
                     if (found) {
                         return false;
                     }
@@ -270,12 +271,10 @@ namespace WebUI {
             if (config_filename == nullptr) {
                 return false;
             }
-            std::error_code ec;
-            FluidPath       p { config_filename->get(), localfsName, ec };
-            if (ec) {
-                return false;
-            }
-            std::string h = HashFS::hash(p);
+            // A plain path, not a FluidPath: HashFS::hash only looks the name up in its map, and a
+            // FluidPath mounts the card for a "/sd/..." Config/Filename (fix wave C1).
+            const std::filesystem::path p { canonicalPath(config_filename->get(), localfsName) };
+            std::string                 h = HashFS::hash(p);
             return ApiV2Rules::normalizeHashFsDigest(h.c_str(), out);
         }
 
@@ -298,9 +297,11 @@ namespace WebUI {
 
         // ------------------------------------------------------------ replies
 
-        ApiV2Rules::Out newOut() {
+        // A reply over s.reply, bounded at `cap`: kReplyCap (spec 4.8) for every route but info,
+        // which passes kInfoCap (ruling 4).
+        ApiV2Rules::Out newOut(size_t cap = ApiV2Rules::kReplyCap) {
             s.reply[0] = '\0';
-            return ApiV2Rules::Out { s.reply, sizeof(s.reply), 0, false };
+            return ApiV2Rules::Out { s.reply, cap, 0, false };
         }
 
         // Content-Length from the bounded buffer (the body is complete before
@@ -354,7 +355,7 @@ namespace WebUI {
                 case Code::StartFailed:
                     return "file did not start";
                 case Code::HistoryUnavailable:
-                    return "job history unavailable";
+                    return ApiV2Rules::kDetailHistoryUnavailable;
                 case Code::LowMemory:
                     return "low memory, retry";
                 case Code::Unavailable:
@@ -434,7 +435,7 @@ namespace WebUI {
             if (d.action == ApiV2Rules::ControlAction::Reply && d.code == Code::Busy) {
                 detail = c == ApiV2Rules::Control::Resume ? "job is not paused" : "no settled hold to reach";
             } else if (d.action == ApiV2Rules::ControlAction::Reply && d.code == Code::UnknownJob) {
-                detail = "unknown token";
+                detail = ApiV2Rules::decideTokenLookup(true, snap.token_find).detail;
             }
             switch (d.action) {
                 case ApiV2Rules::ControlAction::Reply:
@@ -609,6 +610,49 @@ namespace WebUI {
         s_txt.attempt(open, now, writePairingTxt);  // never throws: a failure is retried, paced
     }
 
+    // Shared by GET /api/v2/info and $Api/Info (UsbInfo::info, spec 7.2). The card is not read here:
+    // each caller sets sd_free_bytes itself (PR 8 ruling 7).
+    void ApiV2::fillInfo(ApiV2Rules::InfoFields& f, InfoScratch& s) {
+        devId(s.dev);
+        // The same value the gate signs over (Service::bootIdHex).
+        s.boot = Pairing::service().bootIdHex();
+        s.kid  = Pairing::service().kid();
+        const bool hashed = configSha256(s.sha);
+        // A runtime write ($/name=... over Wi-Fi /command) can reallocate these strings while this
+        // runs on another task: copy them, bounded, under the lock that write takes, and encode
+        // from the copies after it is released (fix wave C3). Copies only under the lock.
+        s.name[0] = s.board[0] = s.meta[0] = s.profile[0] = '\0';
+        if (config != nullptr) {
+            std::lock_guard<std::mutex> lock(Configuration::stringLock());
+            ApiV2Rules::copyInfoField(s.name, config->_name.c_str(), config->_name.size());
+            ApiV2Rules::copyInfoField(s.board, config->_board.c_str(), config->_board.size());
+            ApiV2Rules::copyInfoField(s.meta, config->_meta.c_str(), config->_meta.size());
+            ApiV2Rules::copyInfoField(s.profile, config->_profileId.c_str(), config->_profileId.size());
+        }
+
+        f.fw                 = git_info_short;
+        f.git                = git_info;
+        f.model              = ApiV2Rules::resolveModel(s.profile, hashed);
+        f.dev                = s.dev;
+        f.boot_id            = s.boot.c_str();
+        f.enforcing          = Pairing::service().enforcing();
+        f.kid                = s.kid.c_str();
+        // The window is "open now"; the code flow needs the machine's OLED and buttons.
+        f.pair_open          = Pairing::service().pairWindowOpen(Pairing::nowMs());
+        f.code_flow          = config != nullptr && config->_oled != nullptr && config->_oled->isUsable();
+        f.cfg_name           = s.name;
+        f.cfg_board          = s.board;
+        f.cfg_meta           = s.meta;
+        f.cfg_sha256         = hashed ? s.sha : nullptr;
+        f.comments_vocab     = nullptr;  // kCommentVocabVersion
+        f.ws_port            = Web_Server::port() + 1;
+        f.completion_marking = completion_marking != nullptr && completion_marking->get() ? 1 : 0;
+        f.api_enabled        = api_v2_enable->get() ? 1 : 0;
+        f.verbose_errors     = (config != nullptr && config->_verboseErrors) ? 1 : 0;
+    }
+
+    uint64_t ApiV2::cardFreeBytes() { return sdFreeBytes(); }
+
     // GET /api/v2/info (4.8.1)
     void ApiV2::handleInfo() {
         std::string client;
@@ -630,7 +674,8 @@ namespace WebUI {
                                                                          Pairing::service().bootIdHex(),
                                                                          enforcing,
                                                                          pairOpen,
-                                                                         codeFlow);
+                                                                         codeFlow,
+                                                                         api_v2_enable->get() != 0);
             s_server->sendHeader("Cache-Control", "no-cache");
             s_server->setContentLength(body.size());
             s_server->send(200, "application/json", "");
@@ -639,35 +684,17 @@ namespace WebUI {
             }
             return;
         }
-        char dev[17], sha[65];
-        devId(dev);
-        // The same value the gate signs over (Service::bootIdHex).
-        const std::string boot = Pairing::service().bootIdHex();
-        const std::string kid  = Pairing::service().kid();
-        bool hashed = configSha256(sha);
-
+        // The form's three values are the ones it was chosen by, not a second read (Fable I3).
+        static InfoScratch     sc;  // off wifi_task's tight stack (about 360 bytes); one request at a time
         ApiV2Rules::InfoFields f {};
-        f.fw                 = git_info_short;
-        f.git                = git_info;
-        f.model              = ApiV2Rules::resolveModel(profileId(), hashed);
-        f.dev                = dev;
-        f.boot_id            = boot.c_str();
-        f.enforcing          = enforcing;
-        f.kid                = kid.c_str();
-        f.pair_open          = pairOpen;
-        f.code_flow          = codeFlow;
-        f.cfg_name           = config != nullptr ? config->_name.c_str() : "";
-        f.cfg_board          = config != nullptr ? config->_board.c_str() : "";
-        f.cfg_meta           = config != nullptr ? config->_meta.c_str() : "";
-        f.cfg_sha256         = hashed ? sha : nullptr;
-        f.comments_vocab     = nullptr;  // kCommentVocabVersion
-        f.sd_free_bytes      = sdFreeBytes();
-        f.ws_port            = Web_Server::port() + 1;
-        f.completion_marking = completion_marking != nullptr && completion_marking->get() ? 1 : 0;
-        f.api_enabled        = api_v2_enable->get() ? 1 : 0;
-        f.history            = &s.hist;  // spec 9.2
+        fillInfo(f, sc);
+        f.enforcing     = enforcing;
+        f.pair_open     = pairOpen;
+        f.code_flow     = codeFlow;
+        f.sd_free_bytes = cardFreeBytes();
+        f.history       = &s.hist;  // spec 9.2
 
-        ApiV2Rules::Out o = newOut();
+        ApiV2Rules::Out o = newOut(ApiV2Rules::kInfoCap);
         ApiV2Rules::encodeInfo(o, f);
         sendOut(200, o);
     }
@@ -703,23 +730,21 @@ namespace WebUI {
                 snap.headers_ok          = headersOk(Route::Files);
                 snap.query_ok            = uploadQuery(s_up.q);
                 snap.machine             = machineNow();
-                // Spec 5.6: reserving the card replaces the non-terminal-record
-                // check. It fails while a job is admitted, homing, running,
-                // paused or in teardown, or another upload (XModem) holds the
-                // card; either way the upload is refused as busy.
-                s_upReservation.emplace(JobRec::instance());
-                // A pairing change holds this same reservation through its
-                // write (PROTOCOL.md 11.1), so the mode cannot change while it
-                // is held (review finding 6). One that committed between the
-                // gate above and this point is seen here: an unsigned START
-                // is refused once the machine enforces, before anything is
+                // Spec 2.8: the upload claims the slot. Refused while anything
+                // else holds it (a job, motion, a menu action, another request,
+                // an XModem receive): the existing busy.
+                const bool claimed = Web_Server::claimUpload();
+                // A pairing change holds the slot through its write (PROTOCOL.md
+                // 11.1), so the mode cannot change while the claim is held
+                // (review finding 6). One that committed between the gate
+                // above and this point is seen here: an unsigned START is
+                // refused once the machine enforces, before anything is
                 // opened, and handleFiles' gate replies 400.
-                if (s_upReservation->held() && Pairing::UploadContract::discardAtEnd(Pairing::service().enforcing(), Pairing::uploadSigned())) {
-                    s_upReservation.reset();
+                if (claimed && Pairing::UploadContract::discardAtEnd(Pairing::service().enforcing(), Pairing::uploadSigned())) {
                     s_up.code = Code::BadRequest;
                     return;
                 }
-                snap.non_terminal_exists = !s_upReservation->held();
+                snap.slot_busy = !claimed;
                 snap.sd_free_bytes       = sdFreeBytes();
                 snap.size                = s_up.q.size;
                 snap.heap_free           = xPortGetFreeHeapSize();  //  R3.6, before the upload allocates
@@ -729,8 +754,7 @@ namespace WebUI {
                     log_warn("ApiV2 upload refused, low memory: free " << snap.heap_free << " largest " << snap.heap_largest);
                 }
                 if (s_up.code != Code::Ok) {
-                    s_upReservation.reset();  // nothing opened, nothing written
-                    return;
+                    return;  // nothing opened, nothing written; the claim ends with the request
                 }
                 char target[ApiV2Rules::kMaxBareName + 2];
                 snprintf(target, sizeof(target), "/%s", s_up.q.path);
@@ -848,7 +872,7 @@ namespace WebUI {
             snap.headers_ok          = headersOk(Route::Files);
             snap.query_ok            = uploadQuery(q);
             snap.machine             = machineNow();
-            snap.non_terminal_exists = JobRec::instance().hasNonTerminal();
+            snap.slot_busy = JobRec::instance().slotHeld();
             snap.sd_free_bytes       = UINT64_MAX;  // nothing to write
             snap.size                = 0;
             snap.heap_free           = UINT32_MAX;  // nothing to allocate
@@ -915,10 +939,10 @@ namespace WebUI {
         // without invalidating the entry just made (the epoch still moves).
         // Every other exit ends the scope in resetUpload (invalidate, release).
         if (ApiV2Rules::uploadMayCache(outcome)) {
-            // D12 addendum: the entry records the admitted-API-start count (read under
-            // JobRec's guard, before and outside the cache's).
-            const uint32_t admissions = JobRec::instance().apiAdmissions();
-            s_cache.insert(s_up.q.path, s_up.q.size, s_up.q.sha256, s_up.epoch, admissions);
+            // D12 addendum: the entry records the newest issued seq, the one clock (PR 7
+            // ruling 9; read under JobRec's guard, before and outside the cache's).
+            const uint32_t newestSeq = JobRec::instance().newestSeq();
+            s_cache.insert(s_up.q.path, s_up.q.size, s_up.q.sha256, s_up.epoch, newestSeq);
             Web_Server::endUploadScope(true);
         }
         static const char hex[] = "0123456789abcdef";
@@ -931,9 +955,11 @@ namespace WebUI {
         // The query values echoed exactly: path passed the bare-name grammar
         // and sha256 was 64 lowercase hex, so neither needs escaping.
         ApiV2Rules::Out o = newOut();
-        int n = snprintf(s.reply, sizeof(s.reply), "{\"path\":\"%s\",\"size\":%lu,\"sha256\":\"%s\"}", s_up.q.path,
+        int n = snprintf(s.reply, o.cap, "{\"path\":\"%s\",\"size\":%lu,\"sha256\":\"%s\"}", s_up.q.path,
                          static_cast<unsigned long>(s_up.q.size), sha);
-        o.len = n > 0 ? static_cast<size_t>(n) : 0;
+        // snprintf reports the length it wanted: a cut reply is the overflow's 500, never a read past it.
+        o.len      = n > 0 ? std::min(static_cast<size_t>(n), o.cap - 1) : 0;
+        o.overflow = n < 0 || static_cast<size_t>(n) >= o.cap;  // fail closed
         sendOut(201, o);
     }
 
@@ -971,130 +997,198 @@ namespace WebUI {
             static const ApiV2Rules::StartProofSources kProofSources { MediaGen::blind, MediaGen::current, sdFileSizeIs };
             ApiV2Rules::fillStartCacheProof(snap, s_cache, body, mediaGen, forgottenThrough, kProofSources);
         }
-        bool haveCurrent = JobRec::instance().current(s.b);
-        snap.non_terminal_exists = haveCurrent && !JobRec::isTerminal(static_cast<JobRec::State>(s.b.state));
-        snap.machine             = machineNow();
-        snap.last_is_api_cancel_with_unlock_alarm = haveCurrent && ApiV2Rules::unlockEligible(s.b);
+        // The machine state first, then the record with the unlock arming: protocol_do_alarm
+        // notes an alarm (onAlarm, which disarms the unlock) before the state becomes Alarm, so
+        // an Alarm read here was already noted when the arming is read below.
+        snap.machine        = machineNow();
+        bool unlockEligible = false;
+        bool haveCurrent    = ApiV2Rules::snapshotStartRecord(JobRec::instance(), s.b, unlockEligible);
+        snap.slot_busy = haveCurrent && !JobRec::isTerminal(static_cast<JobRec::State>(s.b.state));
+        snap.last_is_api_cancel_with_unlock_alarm = unlockEligible;
 
         ApiV2Rules::StartDecision d = ApiV2Rules::decideStart(snap);
 
+        // Spec 2.7 step 0: the replies that change nothing come before any claim, so a
+        // retry of a live job still gets its record, not busy. True when it answered. The
+        // install's IdSeen answers through it too (ruling 8).
+        auto answerStepZero = [&](const ApiV2Rules::StartDecision& dd) -> bool {
+            switch (dd.action) {
+                case ApiV2Rules::StartAction::Reply: {
+                    const char* detail = dd.detail;
+                    if (detail == nullptr && dd.code == Code::Busy && dd.job == JobRef::Current) {
+                        detail = "another job is running";
+                    }
+                    replyError(Route::Jobs, dd.code, dd.job, dd.job == JobRef::Named ? &s.a : &s.b, detail);
+                    return true;
+                }
+                case ApiV2Rules::StartAction::Replay:
+                    replyEnvelope(200, &s.a);  // row 1: never a second plot
+                    return true;
+                case ApiV2Rules::StartAction::UnlockThenAccept:
+                case ApiV2Rules::StartAction::ProceedToAccept:
+                    break;
+            }
+            return false;
+        };
+        if (answerStepZero(d)) {
+            return;
+        }
+
+        // Step 1: the start claims the operation slot with label prep. A refusal (another
+        // operation holds it: a job, an upload, a client's move) is the existing busy reply
+        // and touches nothing. The admission converts the claim to the job; every exit before
+        // it sets the claim done, and the protocol loop frees the slot.
+        JobRec::SlotClaim slot(JobRec::instance(), JobRec::SlotWho::of(JobRec::SlotOwner::Request), JobRec::SlotLabel::Prep);
+        if (!slot.held()) {
+            bool live = liveRecord(s.b);
+            replyError(Route::Jobs, Code::Busy, live ? JobRef::Current : JobRef::Null, &s.b, live ? "another job is running" : "busy; retry");
+            return;
+        }
+
         // Amendment D12: a start bound for admission claims its cache entry
-        // first, before anything changes (the unlock's $X included). Saturated
+        // next, before anything changes (the unlock's $X included). Saturated
         // (as the snapshot read it) and the entry used or dropped since the
         // lookup: row 4's reply, nothing claimed. The guard owns the claim from
         // the moment it is taken: every exit before admission, an exception
         // included, releases it; apiAcceptClaimed disarms it on Accepted.
+        // A USB job on the protocol task may saturate the seen-ID set between
+        // the snapshot and this take. That is safe: unsaturated and Unknown at
+        // the snapshot proved this id never admitted this power-on (saturation
+        // only grows, and it forgets the oldest entry, which was not this id),
+        // and apiAccept's locked id re-check refuses an install of it since.
         ApiV2Rules::StartClaimGuard claim(s_cache, body, mediaGen);
-        if (d.action == ApiV2Rules::StartAction::ProceedToAccept || d.action == ApiV2Rules::StartAction::UnlockThenAccept) {
-            if (claim.take(snap.ids_saturated).refuse) {
-                replyError(Route::Jobs, Code::HistoryUnavailable, JobRef::Omit, &s.b);
+        if (claim.take(snap.ids_saturated).refuse) {
+            replyError(Route::Jobs, Code::HistoryUnavailable, JobRef::Omit, &s.b);
+            return;
+        }
+
+        if (d.action == ApiV2Rules::StartAction::UnlockThenAccept) {
+            // The unlock rule (ledger M50). STAGE 0 ONLY (H1, follow-up 15): clearing an
+            // API-cancel Alarm and auto-homing on the next start is implicit
+            // motion, accepted only on a .dev build with the user present,
+            // and revisited at the increment-2 gate before Stage 1. The $X
+            // command runs disable_alarm_lock itself (isStuck check,
+            // AlarmUnlock message, Idle), so nothing of it is copied here.
+            // It runs under the start's slot claim (spec 2.2 rule 2): dispatch claims nothing.
+            char unlock[] = "$X";
+            settings_execute_line(unlock, allChannels, AuthenticationLevel::LEVEL_ADMIN, SlotContext::under(slot));
+            if (machineNow() != MachineState::Idle) {
+                replyError(Route::Jobs, Code::Alarm, JobRef::Omit, nullptr);
                 return;
             }
         }
 
-        switch (d.action) {
-            case ApiV2Rules::StartAction::Reply: {
-                const char* detail = d.detail;
-                if (detail == nullptr && d.code == Code::Busy && d.job == JobRef::Current) {
-                    detail = "another job is running";
-                }
-                replyError(Route::Jobs, d.code, d.job, d.job == JobRef::Named ? &s.a : &s.b, detail);
-                return;
-            }
-            case ApiV2Rules::StartAction::Replay:
-                replyEnvelope(200, &s.a);  // row 1: never a second plot
-                return;
-            case ApiV2Rules::StartAction::UnlockThenAccept: {
-                // A refused start changes nothing (Task 20 review): an upload
-                // that holds the card refuses it here, before the $X, as
-                // apiAccept would after it. Both refusals here return with the
-                // claim guard armed, so the claim is released (D12).
-                if (JobRec::instance().uploadReserved()) {
-                    bool live = liveRecord(s.b);
-                    replyError(Route::Jobs, Code::Busy, live ? JobRef::Current : JobRef::Null, &s.b, "an upload is in progress; retry");
-                    return;
-                }
-                // The unlock rule (ledger M50). STAGE 0 ONLY (H1, follow-up 15): clearing an
-                // API-cancel Alarm and auto-homing on the next start is implicit
-                // motion, accepted only on a .dev build with the user present,
-                // and revisited at the increment-2 gate before Stage 1. The $X
-                // command runs disable_alarm_lock itself (isStuck check,
-                // AlarmUnlock message, Idle), so nothing of it is copied here.
-                char unlock[] = "$X";
-                settings_execute_line(unlock, allChannels, AuthenticationLevel::LEVEL_ADMIN);
-                if (machineNow() != MachineState::Idle) {
-                    replyError(Route::Jobs, Code::Alarm, JobRef::Omit, nullptr);
-                    return;
-                }
-                break;
-            }
-            case ApiV2Rules::StartAction::ProceedToAccept:
-                break;
-        }
-
-        // Admission (spec 5.1), one critical section: no upload reserved, no
-        // live record or teardown, claim the seq, insert the seen ID, install
-        // the Accepted record. The machine state is read in the call itself.
-        // "/" + name opens /sd/<name> exactly once (plan decision 6, T10
-        // finding); the pin is that file's canonical path (spec 8.3).
+        // Step 2 (spec 2.7, 6; F4), through StartPrep under the slot and cache claims: under the
+        // media lock the mount, the generation, the mark resolution and the stat of /sd/<name>
+        // ("/" + name, opened exactly once: plan decision 6, T10 finding). The generation step 2
+        // expects is the one the cache proof was checked under (ruling 7): a card change or a
+        // blind period since is busy. The cache proved the bare name exists, so nothing is
+        // stripped (StartPrep's decide is OpenAsIs). The launch spec and the canonical path are
+        // StartFw::scratch() (this handler holds the start's prep claim; no 300-byte local on
+        // wifi_task's 6 KB stack).
         char param[ApiV2Rules::kMaxBareName + 2];
         snprintf(param, sizeof(param), "/%s", body.path);
-        const std::string    pin = protocol_job_pin_path(sdName, param);
-        JobRec::ApiStart     start { body.client_job_id, body.path, body.size, body.sha256, mediaGen, pin.c_str(), mutationEpoch };
-        JobRec::Admission    admitted;
+        JobRec::ApiStart  start { body.client_job_id, body.path, body.size, body.sha256, mutationEpoch };
+        JobRec::Admission admitted;
         // The 202 body, copied inside the admission section (spec 5.4). Final review, I2: it is
         // s.a, the static scratch, not a 300-byte local held on wifi_task's 6 KB stack across
-        // runFile. s.a (the record named by client_job_id) is dead here: decideStart has
+        // the reply. s.a (the record named by client_job_id) is dead here: decideStart has
         // decided, and only the Reply and Replay branches above read it, and they returned.
         // Nothing below writes it before the 202 is built: the refusal and failure replies
-        // use s.b, and runFile never touches this file's scratch. One request at a time:
+        // use s.b. One request at a time:
         // handlers run only from wifi_config.handle() on wifi_task and never re-enter it.
         JobRec::Record&      snapshot = s.a;
-        // A refusal releases the claim at once (Amendment D12); Accepted disarms the guard, so the
-        // claim stays whatever runFile does.
-        JobRec::AcceptResult accepted =
-            ApiV2Rules::apiAcceptClaimed(claim, JobRec::instance(), start, machineNow() == MachineState::Idle, admitted, &snapshot);
-        takeHistory();  // the replies below report the history as the accept left it (it may latch saturation)
-        if (accepted != JobRec::AcceptResult::Accepted) {
-            // NotIdle is a lost race with another start (or a control effect in
-            // flight, or an exhausted seq): busy with the live record, or "job":null
-            // when the rival already finished. UploadReserved (spec 5.1, 5.6): an upload holds the card;
-            // the spec names no reply, so it is the same 409 busy, with no job.
-            bool live = liveRecord(s.b);
-            if (accepted == JobRec::AcceptResult::UploadReserved) {
-                replyError(Route::Jobs, Code::Busy, live ? JobRef::Current : JobRef::Null, &s.b, "an upload is in progress; retry");
-            } else if (accepted == JobRec::AcceptResult::MutationReserved) {
-                // Spec 8.3: a writer holds the file, or the cache proof went stale
-                // under a write. The existing busy refusal; nothing was recorded.
-                replyError(Route::Jobs, Code::Busy, live ? JobRef::Current : JobRef::Null, &s.b, "the file is being changed; retry");
-            } else if (live) {
-                replyError(Route::Jobs, Code::Busy, JobRef::Current, &s.b, "another job is running");
-            } else if (JobRec::instance().controlEffectInFlight()) {
-                // A control's machine effect is pending (second review B2; a cancel holds
-                // it until its reset ran, F2): the same 409, with a neutral detail (F3). Read
-                // after the refusal, so a gate cleared meanwhile gets the text below: the
-                // code and status are the same either way.
-                replyError(Route::Jobs, Code::Busy, JobRef::Null, &s.b, "busy; retry");
-            } else {
-                replyError(Route::Jobs, Code::Busy, JobRef::Null, &s.b, "another start was accepted first; retry");
+        JobRec::AcceptResult accepted = JobRec::AcceptResult::NotIdle;  // set by the install
+        // Step 3, the install (StartPrep runs it with the media lock released): admission (spec
+        // 5.1), one critical section: no upload reserved, no live record or teardown, the slot
+        // claim held (converted to the job), the generation and launch state unchanged, claim the
+        // seq, insert the seen ID, install the Accepted record. A refusal releases the cache claim
+        // at once (Amendment D12); Accepted disarms the guard: the claim is the job's now. The
+        // history is taken after every accept, a refused one included (finding 13): the replies
+        // below report it as the accept left it (it may latch saturation). A refusal before the
+        // install leaves the guard armed: its scope's end releases the claim, and no ID is spent.
+        const StartPrep::Outcome o =
+            StartFw::start(slot, sdName, param, mediaGen, [&](const JobRec::LaunchSpec& spec, const char* /*recordPath: body.path*/) -> bool {
+                accepted = ApiV2Rules::apiAcceptClaimed(slot, claim, JobRec::instance(), start, spec, machineNow() == MachineState::Idle, admitted, &snapshot);
+                takeHistory();
+                return accepted == JobRec::AcceptResult::Accepted;
+            });
+        switch (o) {
+            case StartPrep::Outcome::Installed:
+                // Spec 2.7 step 4: the protocol loop homes or opens it on its next pass; a failed
+                // open there ends the record open_failed, which the client reads from
+                // /api/v2/job. Nothing here opens a file.
+                replyEnvelope(202, &snapshot);  // not the live record: the protocol task may have advanced it already
+                return;
+            case StartPrep::Outcome::InstallRefused: {
+                if (accepted == JobRec::AcceptResult::IdSeen) {
+                    // Spec 4.1, ruling 8: another install of this ID (a USB job, on the protocol
+                    // task) came after step 0. Refresh the ID rows as step 0 reads them and decide
+                    // again: the ID rows come first, so the answer is the one step 0 would have
+                    // given had that install come first (Replay, id_conflict, history_unavailable).
+                    // Anything else cannot happen, and is the existing busy: never an accept.
+                    snap.id_known    = JobRec::instance().findByClientJobId(body.client_job_id, s.a);
+                    snap.id_same_sha = snap.id_known && s.a.has_sha256 && std::memcmp(s.a.sha256, body.sha256, sizeof(body.sha256)) == 0;
+                    snap.seen        = JobRec::instance().seen(body.client_job_id, body.sha256);
+                    d                = ApiV2Rules::decideStart(snap);
+                    const bool idRow = d.action == ApiV2Rules::StartAction::Replay ||
+                                       (d.action == ApiV2Rules::StartAction::Reply &&
+                                        (d.code == Code::IdConflict || d.code == Code::HistoryUnavailable));
+                    if (idRow && answerStepZero(d)) {
+                        return;
+                    }
+                    replyError(Route::Jobs, Code::Busy, JobRef::Null, &s.b, "busy; retry");
+                    return;
+                }
+                // NotIdle is a lost race with another start (or a control effect in
+                // flight, or an exhausted seq): busy with the live record, or "job":null
+                // when the rival already finished. NoSlot (the slot claim was lost, spec 2.7) and
+                // Changed (spec 2.7 step 3) are the same busy, below.
+                bool live = liveRecord(s.b);
+                if (accepted == JobRec::AcceptResult::MutationReserved) {
+                    // Spec 8.3: a writer holds the file, or the cache proof went stale
+                    // under a write. The existing busy refusal; nothing was recorded.
+                    replyError(Route::Jobs, Code::Busy, live ? JobRef::Current : JobRef::Null, &s.b, "the file is being changed; retry");
+                } else if (live) {
+                    replyError(Route::Jobs, Code::Busy, JobRef::Current, &s.b, "another job is running");
+                } else if (accepted == JobRec::AcceptResult::Changed) {
+                    // Spec 2.7 step 3: a reset, a card change or blind period since step 2, or a
+                    // pending reboot (ruling 15). The existing busy refusal; nothing was recorded.
+                    replyError(Route::Jobs, Code::Busy, JobRef::Null, &s.b, "busy; retry");
+                } else if (JobRec::instance().controlEffectInFlight()) {
+                    // A control's machine effect is pending (second review B2; a cancel holds
+                    // it until its reset ran, F2): the same 409, with a neutral detail (F3). Read
+                    // after the refusal, so a gate cleared meanwhile gets the text below: the
+                    // code and status are the same either way.
+                    replyError(Route::Jobs, Code::Busy, JobRef::Null, &s.b, "busy; retry");
+                } else {
+                    replyError(Route::Jobs, Code::Busy, JobRef::Null, &s.b, "another start was accepted first; retry");
+                }
+                return;
             }
-            return;
+            case StartPrep::Outcome::Busy: {
+                // Ruling 8: a blind period or a generation moved since the cache proof (ruling
+                // 7), or out of memory building the canonical path. Nothing was recorded.
+                bool live = liveRecord(s.b);
+                replyError(Route::Jobs, Code::Busy, live ? JobRef::Current : JobRef::Null, &s.b, "busy; retry");
+                return;
+            }
+            case StartPrep::Outcome::NoCard:
+            case StartPrep::Outcome::Missing:
+            case StartPrep::Outcome::TooLong:
+            case StartPrep::Outcome::StripRefused:
+            case StartPrep::Outcome::StripFailed:
+            case StartPrep::Outcome::Invalid:  // not reached: a valid bare name is never empty or marked
+                // Ruling 8: step 2 refused the file. There is no record, so 500 start_failed with
+                // "job": null and fw_error the code a line would get (60 no card, 66 missing,
+                // 70 a refused strip).
+                replyError(Route::Jobs, Code::StartFailed, JobRef::Null, nullptr, errorString(StartPrep::lineError(o)), static_cast<int32_t>(StartPrep::lineError(o)));
+                return;
         }
-
-        // runFile executes this start's own admission handle and never
-        // re-admits (spec 5.1); a stale handle (a reset or cancel landed
-        // first) opens nothing and returns Ok, so the reply reads the record.
-        Error err = runFile(sdName, param, AuthenticationLevel::LEVEL_ADMIN, allChannels, admitted);
-        if (err != Error::Ok) {
-            JobRec::instance().onRunFileError(static_cast<int32_t>(err));  // J4a (no-op after J4)
-            JobRec::instance().current(s.b);
-            replyError(Route::Jobs, Code::StartFailed, JobRef::Current, &s.b, errorString(err), static_cast<int32_t>(err));
-            return;
-        }
-        replyEnvelope(202, &snapshot);  // not the live record: the protocol task may have advanced it already
     }
 
-    // GET /api/v2/job[?client_job_id=<uuid>] (4.8.4)
+    // GET /api/v2/job[?client_job_id=<uuid> | ?token=<token>] (4.8.4, automation spec 5.1). The
+    // reply is ApiV2Rules::encodeJobRead's, the same bytes $Job/Status sends over USB (spec 4.2).
     void ApiV2::handleJob() {
         if (Pairing::gate(*s_server, nullptr, nullptr) == Pairing::Gate::Refused) {
             return;
@@ -1102,39 +1196,23 @@ namespace WebUI {
         if (!methodGate(Route::Job)) {
             return;
         }
-        if (s_server->hasArg("client_job_id")) {
-            String  id = s_server->arg("client_job_id");
-            uint8_t u[16];
-            if (!ApiV2Rules::parseUuid(id.c_str(), u)) {
-                replyError(Route::Job, Code::BadRequest, JobRef::Omit, nullptr, "client_job_id is not a UUID");
-                return;
-            }
-            char canon[37];  // the ring stores the lowercase canonical form
-            snprintf(canon,
-                     sizeof(canon),
-                     "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-                     u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
-            bool found = JobRec::instance().findByClientJobId(canon, s.a);
-            // Spec 4.4: a lookup carries no digest; any seen-ID entry for the id
-            // answers (SameDigest or OtherDigest), so the zero digest only
-            // tells "seen" from Unknown.
-            static const uint8_t kNoDigest[32] = {};
-            JobRec::Seen         seen          = JobRec::instance().seen(canon, kNoDigest);
-            switch (ApiV2Rules::decideJobLookup(found, seen, JobRec::instance().idsSaturated())) {
-                case ApiV2Rules::LookupAction::Found:
-                    replyEnvelope(200, &s.a);
-                    return;
-                case ApiV2Rules::LookupAction::HistoryUnavailable:
-                    replyError(Route::Job, Code::HistoryUnavailable, JobRef::Omit, nullptr);
-                    return;
-                case ApiV2Rules::LookupAction::UnknownJob:
-                    replyError(Route::Job, Code::UnknownJob, JobRef::Omit, nullptr, "unknown client_job_id");
-                    return;
-            }
-            return;
+        // The URL query arguments where the core keeps them, borrowed (a String copy can
+        // fail to allocate and read a valid value as malformed), each counted so a
+        // repeated name is refused, never answered from its first value.
+        int                        tokenCount = 0;
+        int                        idCount    = 0;
+        const String*              token      = Pairing::queryArgRef(*s_server, "token", tokenCount);
+        const String*              id         = Pairing::queryArgRef(*s_server, "client_job_id", idCount);
+        const ApiV2Rules::JobQuery q          = ApiV2Rules::decideJobQuery(tokenCount, idCount);
+        // The argument of the branch q names (its count is 1 there, so it is non-null), else none.
+        const String* arg = q == ApiV2Rules::JobQuery::ByToken ? token : q == ApiV2Rules::JobQuery::ById ? id : nullptr;
+        ApiV2Rules::Out o  = newOut();
+        const int       st = ApiV2Rules::encodeJobRead(o, JobRec::instance(), q, arg ? arg->c_str() : nullptr, arg ? arg->length() : 0,
+                                                       state_name(), s.hist, s.a, s.b);
+        if (st == 500) {  // the read's own codes are 200, 400, 404 and 409: only ruling 17's overflow is 500
+            log_error("ApiV2 reply overflow on " << s_server->uri().c_str());
         }
-        bool have = JobRec::instance().current(s.b);
-        replyEnvelope(200, have ? &s.b : nullptr);  // {job:null, machine_state} on an empty ring (M59)
+        sendOut(st, o);
     }
 
     // The issuer check for queued controls (ApiV2Rules::setIssuerCheck). Runs

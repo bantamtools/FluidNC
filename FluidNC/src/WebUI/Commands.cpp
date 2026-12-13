@@ -6,12 +6,13 @@
 #include <Esp.h>        // ESP.restart()
 
 #include "Authentication.h"  // MAX_LOCAL_PASSWORD_LENGTH
+#include "../JobRecord.h"    // JobRec::instance().latchRebootPending
 
 #include <esp_err.h>
 #include <cstring>
 
 namespace WebUI {
-    bool COMMANDS::_restart_MCU = false;
+    std::atomic<bool> COMMANDS::_restart_MCU { false };
 
     bool COMMANDS::isLocalPasswordValid(char* password) {
         if (!password) {
@@ -36,13 +37,18 @@ namespace WebUI {
     /**
      * Restart ESP
      */
-    void COMMANDS::restart_MCU() { _restart_MCU = true; }
+    void COMMANDS::restart_MCU() {
+        // F4: the line or request that schedules the restart ends before the poller restarts, so
+        // its claim frees first; the latch keeps a job or an upload from claiming in that gap.
+        JobRec::instance().latchRebootPending();
+        _restart_MCU.store(true);
+    }
 
     /**
      * Handle not critical actions that must be done in sync environement
      */
     void COMMANDS::handle() {
-        if (_restart_MCU) {
+        if (_restart_MCU.load()) {
             ESP.restart();
             while (1) {}
         }

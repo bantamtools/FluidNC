@@ -8,6 +8,8 @@
 #include <map>
 #include <nvs.h>
 #include "Pairing/ResetRules.h"
+#include "JobRecord.h"       // JobRec::SlotClaim, JobRec::SlotWho
+#include "SlotClassRules.h"  // SlotClass::Decision
 
 // Initialize the configuration subsystem
 void settings_init();
@@ -84,9 +86,26 @@ public:
     bool isLocalOnly() const { return _localOnly; }
 };
 
+// How a dispatched line meets the operation slot (spec 2.2). `held` is a claim the caller
+// already holds (a macro's, or the enclosing command's): the line runs under it and makes none.
+// Otherwise a line that must claim takes one for `who`. A line a job reads from its own file
+// (jobFileLine) never claims.
+struct SlotContext {
+    const JobRec::SlotClaim* held = nullptr;
+    JobRec::SlotWho          who;
+    bool                     jobFileLine = false;
+    static SlotContext       forChannel(Channel& ch);  // job file, macro, or channel(ch, gen)
+    static SlotContext       forRequest();             // an HTTP request ([ESP] over /command)
+    static SlotContext       under(const JobRec::SlotClaim& c);
+};
+
+// A command action that sees the claim its line runs under, to hand on (nested dispatch).
+using ClaimedAction = Error (*)(char*, WebUI::AuthenticationLevel, Channel&, const JobRec::SlotClaim&);
+
 class Command : public Word {
 protected:
     bool (*_cmdChecker)();
+    const SlotClass::Entry* _slotEntry;  // SlotClass::find(fullName); null: fail-safe Change
 
 public:
     // Command::List is a vector of all commands,
@@ -100,7 +119,10 @@ public:
     // Derived classes may override it to do something.
     virtual void addWebui(WebUI::JSONencoder*) {};
 
-    virtual Error action(char* value, WebUI::AuthenticationLevel auth_level, Channel& out) = 0;
+    // The command's class for the operation slot, with or without a value (spec 2.5).
+    SlotClass::Decision slotDecision(bool hasValue) const { return SlotClass::ofCommand(_slotEntry, hasValue); }
+
+    virtual Error action(char* value, WebUI::AuthenticationLevel auth_level, Channel& out, const JobRec::SlotClaim& claim) = 0;
 };
 
 class Setting : public Word {
@@ -406,8 +428,9 @@ public:
 
 class WebCommand : public Command {
 private:
-    Error (*_action)(char*, WebUI::AuthenticationLevel, Channel& out);
-    const char* password;
+    Error (*_action)(char*, WebUI::AuthenticationLevel, Channel& out) = nullptr;
+    ClaimedAction _claimedAction = nullptr;
+    const char*   password;
 
 public:
     WebCommand(const char*   description,
@@ -419,13 +442,23 @@ public:
                bool (*cmdChecker)() = notIdleOrAlarm) :
         Command(description, type, permissions, grblName, name, cmdChecker),
         _action(action) {}
+    WebCommand(const char*   description,
+               type_t        type,
+               permissions_t permissions,
+               const char*   grblName,
+               const char*   name,
+               ClaimedAction action,
+               bool (*cmdChecker)() = notIdleOrAlarm) :
+        Command(description, type, permissions, grblName, name, cmdChecker),
+        _claimedAction(action) {}
 
-    Error action(char* value, WebUI::AuthenticationLevel auth_level, Channel& out);
+    Error action(char* value, WebUI::AuthenticationLevel auth_level, Channel& out, const JobRec::SlotClaim& claim) override;
 };
 
 class UserCommand : public Command {
 private:
-    Error (*_action)(const char*, WebUI::AuthenticationLevel, Channel&);
+    Error (*_action)(const char*, WebUI::AuthenticationLevel, Channel&) = nullptr;
+    Error (*_claimedAction)(const char*, WebUI::AuthenticationLevel, Channel&, const JobRec::SlotClaim&) = nullptr;
 
 public:
     UserCommand(const char* grblName,
@@ -435,14 +468,21 @@ public:
                 permissions_t auth = WG) :
         Command(NULL, GRBLCMD, auth, grblName, name, cmdChecker),
         _action(action) {}
+    UserCommand(const char* grblName,
+                const char* name,
+                Error (*action)(const char*, WebUI::AuthenticationLevel, Channel&, const JobRec::SlotClaim&),
+                bool (*cmdChecker)(),
+                permissions_t auth = WG) :
+        Command(NULL, GRBLCMD, auth, grblName, name, cmdChecker),
+        _claimedAction(action) {}
 
-    Error action(char* value, WebUI::AuthenticationLevel auth_level, Channel& response);
+    Error action(char* value, WebUI::AuthenticationLevel auth_level, Channel& response, const JobRec::SlotClaim& claim) override;
 };
 
 // Execute the startup script lines stored in non-volatile storage upon initialization
 void  settings_execute_startup();
-Error settings_execute_line(char* line, Channel& out, WebUI::AuthenticationLevel);
-Error do_command_or_setting(const char* key, char* value, WebUI::AuthenticationLevel auth_level, Channel&);
+Error settings_execute_line(char* line, Channel& out, WebUI::AuthenticationLevel, const SlotContext& ctx);
+Error do_command_or_setting(const char* key, char* value, WebUI::AuthenticationLevel auth_level, Channel&, const SlotContext& ctx);
 Error execute_line(char* line, Channel& channel, WebUI::AuthenticationLevel auth_level);
 
 extern enum_opt_t onoffOptions;

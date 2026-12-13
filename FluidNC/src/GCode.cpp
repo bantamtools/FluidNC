@@ -2313,6 +2313,10 @@ Error gc_execute_line(char* line) {
 #ifdef PAUSESIM
                 hostsim::g_phase = hostsim::Phase::M0Hold;
 #endif
+                // Ruling 12: an M0 is a stop for the operator (a pen or tool change). Latched
+                // before its hold is posted, so an API pause that lands between the drain above
+                // and this hold, and settles first, is not API-resumable either.
+                JobRec::instance().onOperatorHoldRequested();
                 //  Suppress the park retract for the M0 hold ITSELF. Scoped to just
                 // this hold, so a user feedhold landing in the drain above still retracts.
                 sys.programHold = true;

@@ -13,6 +13,8 @@
 #include <memory>
 #include <mutex>
 
+#include "src/MarkKind.h"
+
 namespace sdfiles {
 
 using EntryId = uint16_t;
@@ -31,10 +33,6 @@ constexpr uint16_t kInitialMaxEntries  = 800;
 enum class FileClass : uint8_t { Gcode = 0, Firmware = 1, Config = 2 };
 
 enum class SortMode : uint8_t { NameAsc = 0, NameDesc = 1, Oldest = 2, Newest = 3 };
-
-// UTF-8 bytes of U+2713 (checkmark) completion prefix.
-constexpr char   kCompletionPrefix[] = "\xE2\x9C\x93";
-constexpr size_t kCompletionPrefixLen = 3;
 
 class SDFileTable {
 public:
@@ -58,8 +56,9 @@ public:
     // (and after a scan refill) before using childCount/childAt/nextIncompleteFile.
     // The re-sort is RAM-only (no disk I/O), cheap relative to the disk catalog.
 
-    // Appends an entry. rawName is the on-disk basename; a leading checkmark prefix is
-    // stripped and the completed bit set. Returns the new EntryId, or kInvalidEntry if
+    // Appends an entry. rawName is the on-disk basename; a leading mark (✓ or ✗,
+    // MarkKind.h) is stripped and its kind stored in the entry's mark byte, on files and
+    // directories alike. Returns the new EntryId, or kInvalidEntry if
     // the arena or handle table is full, or the name (after strip) exceeds kMaxNameLen.
     EntryId addEntry(EntryId parent, FileClass cls, bool isDir, uint32_t mtime,
                      const char* rawName);
@@ -75,13 +74,13 @@ public:
     // failure (in which case the old entry is left live).
     EntryId renameEntry(EntryId id, const char* newRawName);
 
-    // Sets/clears the completed bit (name and sort position unchanged).
-    void setCompleted(EntryId id, bool completed);
+    // Sets the entry's stored mark (name and sort position unchanged). Bumps the revision.
+    void setMark(EntryId id, MarkKind m);
 
     // Accessors. Behavior is undefined for kInvalidEntry; callers must pass live ids.
     bool        isDir(EntryId id) const;
     bool        isLive(EntryId id) const;
-    bool        isCompleted(EntryId id) const;
+    MarkKind    mark(EntryId id) const;  // the stored mark: None, Done (✓) or Skipped (✗)
     FileClass   fileClass(EntryId id) const;
     uint32_t    mtime(EntryId id) const;
     // Canonical basename, NUL-terminated. The returned pointer is valid only until the
@@ -90,6 +89,10 @@ public:
     // Copies the canonical basename into `out` (NUL-terminated, truncated to cap-1).
     // Safe to hold across other table calls.
     void        copyName(EntryId id, char* out, size_t cap) const;
+    // The on-disk basename: the stored mark's bytes (none for None) then the
+    // canonical name, NUL-terminated, cut to cap-1 like copyName (the cut may fall
+    // inside the mark).
+    void        labelOf(EntryId id, char* out, size_t cap) const;
     EntryId     parent(EntryId id) const;
 
     // Rebuilds the index over live entries: grouped by parent, then ordered by mode.
@@ -107,32 +110,36 @@ public:
     // with no content of that class. Reflects the content mask as of the last
     // rebuildIndex().
     bool    dirContains(EntryId dir, FileClass cls) const;
-    // First live child of `dir` whose canonical name equals `name` (checkmark-stripped,
-    // as stored), or kInvalidEntry. Scans entries directly, NOT the index, so it is
-    // valid before rebuildIndex (used for path resolution during mutations).
-    EntryId findChild(EntryId dir, const char* name) const;
-    // Completion-aware overload: like findChild(dir, name) but additionally requires
-    // the entry's completed bit to equal `completed`. When both a completed and an
-    // incomplete entry share the same canonical name under the same parent, this
-    // overload selects the correct variant. Returns kInvalidEntry if the requested
-    // completion variant is absent.
-    EntryId findChild(EntryId dir, const char* name, bool completed) const;
+    // First live child of `dir` whose canonical name equals `name` (mark-stripped, as
+    // stored) and whose stored mark equals `m`, or kInvalidEntry. Mark-exact: x, ✓x and
+    // ✗x under one parent are three entries, each found only by its own kind. Scans
+    // entries directly, NOT the index, so it is valid before rebuildIndex (used for path
+    // resolution during mutations).
+    EntryId findChild(EntryId dir, const char* name, MarkKind m) const;
 
     // Reconstructs the base-relative path ("/folder/sub/basename"; leading '/', no
-    // "/sd") into `out`. includeCompletionMark=true re-inserts the checkmark prefix on
-    // the basename when the entry's completed bit is set, giving the exact on-disk name.
+    // "/sd") into `out`. includeMark=true re-inserts each component's stored mark (✓ or
+    // ✗, directories included), giving the exact on-disk path.
     // Allocation-free; returns false (out left empty) if it does not fit or the tree is
     // deeper than kMaxDepth.
     bool fullPath(EntryId id, char* out, size_t cap,
-                  bool includeCompletionMark = false) const;
+                  bool includeMark = false) const;
+
+    // The path a start request names for `id`: every directory component carries its
+    // stored mark (the real on-disk directory), the leaf is bare (the request names the
+    // unmarked file; resolution finds its ✓ or ✗ copy). Used for Run Next's advertised
+    // path. Same contract as fullPath otherwise.
+    bool launchPath(EntryId id, char* out, size_t cap) const;
 
     // Next incomplete file in dir after `after` in sorted order; pass kInvalidEntry for
-    // `after` to get the first. Skips directories and completed files. kInvalidEntry
-    // when none remain.
+    // `after` to get the first. Skips directories and any marked (✓ or ✗) file.
+    // kInvalidEntry when none remain.
     EntryId nextIncompleteFile(EntryId dir, EntryId after) const;
 
     // True when a further addEntry of a minimal entry could not fit (arena or handles).
     bool full() const;
+    // Every entry id is spent (compact() never lowers the count): no add succeeds until reset().
+    bool atEntryLimit() const { return _entryCount >= _maxEntries; }
 
     size_t liveCount() const;  // the "N" in "showing N"
 
@@ -141,7 +148,7 @@ public:
 
     // Scan completeness: false once a scan was truncated by the arena cap or the
     // file-count ceiling. Defaults true (an empty/never-scanned table truncated
-    // nothing). Distinct from the per-entry isCompleted() completion API.
+    // nothing). Distinct from the per-entry mark().
     bool scanComplete() const { return _scanComplete; }
     void setScanComplete(bool complete) {
         if (complete != _scanComplete) {
@@ -187,7 +194,9 @@ private:
 
     Header*       headerAt(EntryId id);
     const Header* headerAt(EntryId id) const;
-    static const char* stripCompletion(const char* rawName, bool& completedOut);
+    static const char* stripMark(const char* rawName, MarkKind& markOut);
+    enum class PathMarks : uint8_t { None, All, DirsOnly };
+    bool buildPath(EntryId id, char* out, size_t cap, PathMarks marks) const;
     int compareNames(EntryId a, EntryId b) const;  // length-aware, copy-free
 
     std::unique_ptr<uint8_t[]>  _arena;

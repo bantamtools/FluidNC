@@ -89,13 +89,15 @@ bool addOrReplaceEntry(SDFileTable& t, const char* relPath, bool isDir,
     const char* basename = lastSlash + 1;
     if (basename[0] == '\0') return false;  // trailing slash -> no basename
 
-    // Idempotent overwrite: drop any existing live entry at this exact path first.
-    EntryId existing = SDMenu::resolvePath(t, relPath);
-    if (existing != kInvalidEntry) {
-        t.removeEntry(existing);
-    }
+    // Idempotent overwrite: the existing live entry at this exact path is dropped only once the
+    // new leaf is in (below), so a failed add leaves it live and no id the sorted index still
+    // holds is tombstoned and redirected (codex-verify #5).
+    const EntryId existing = SDMenu::resolvePath(t, relPath);
 
-    // Resolve the parent directory chain, creating missing directories as we go.
+    // Resolve the parent directory chain, creating missing directories as we go. Each
+    // component's mark is stripped and matched exactly, so an event under /✓d/ or /✗d/
+    // reuses that stored directory; a missing one is created from the raw component
+    // (addEntry stores its mark).
     EntryId parent = kRootParent;
     const char* p = relPath + 1;
     while (p < lastSlash) {
@@ -106,7 +108,10 @@ bool addOrReplaceEntry(SDFileTable& t, const char* relPath, bool isDir,
         char buf[kMaxNameLen + 1];
         std::memcpy(buf, p, compLen);
         buf[compLen] = '\0';
-        EntryId child = t.findChild(parent, buf);
+        const char*    canon    = buf;
+        size_t         canonLen = compLen;
+        const MarkKind kind     = SDMenu::stripMarkInPlace(canon, canonLen);
+        EntryId        child    = t.findChild(parent, canon, kind);
         if (child == kInvalidEntry) {
             child = t.addEntry(parent, FileClass::Gcode, /*isDir=*/true, 0, buf);
             if (child == kInvalidEntry) {
@@ -119,13 +124,28 @@ bool addOrReplaceEntry(SDFileTable& t, const char* relPath, bool isDir,
         p = (end < lastSlash) ? end + 1 : end;
     }
 
-    // Append the leaf, with one compact-then-retry on a full arena.
+    // Append the leaf, with one compact-then-retry on a full arena; then drop the old entry.
     EntryId id = t.addEntry(parent, cls, isDir, mtime, basename);
     if (id == kInvalidEntry) {
         t.compact();
         id = t.addEntry(parent, cls, isDir, mtime, basename);
     }
-    return id != kInvalidEntry;
+    if (id != kInvalidEntry) {
+        if (existing != kInvalidEntry) {
+            t.removeEntry(existing);
+        }
+        return true;
+    }
+    // Still no room. At the entry limit nothing frees an id (compact() keeps them): fail with the
+    // old entry live. Otherwise the arena is full: the old entry's bytes are exactly what the new
+    // leaf needs (the same parent and name, so no directory was created above), so dropping it
+    // and compacting makes the add succeed.
+    if (existing == kInvalidEntry || t.atEntryLimit()) {
+        return false;
+    }
+    t.removeEntry(existing);
+    t.compact();
+    return t.addEntry(parent, cls, isDir, mtime, basename) != kInvalidEntry;
 }
 
 bool removeEntryByPath(SDFileTable& t, const char* relPath) {
@@ -146,19 +166,20 @@ bool applyCompletionTransition(SDFileTable& t, const char* sourceRel,
     // No destination says nothing about the new state: change nothing.
     if (destRel == nullptr || destRel[0] == '\0') return false;
 
-    // Determine the new completed state from the leaf basename of destRel.
-    const char* lastSlash    = std::strrchr(destRel, '/');
-    const char* leaf         = (lastSlash != nullptr) ? lastSlash + 1 : destRel;
-    const bool  newCompleted = (std::strncmp(leaf, kCompletionPrefix, kCompletionPrefixLen) == 0);
+    // The new mark is the destination leaf's exact mark (none, ✓ or ✗).
+    const char*    lastSlash = std::strrchr(destRel, '/');
+    const char*    leaf      = (lastSlash != nullptr) ? lastSlash + 1 : destRel;
+    const MarkKind newMark   = markOf(leaf);
 
     // Resolve the source entry (pre-transition path). Nothing to do if absent.
     EntryId src = SDMenu::resolvePath(t, rootedMenuPath(sourceRel).c_str());
     if (src == kInvalidEntry) return false;
 
-    // Resolve the twin (the existing entry at the destination path) unconditionally,
-    // BEFORE any mutation, while src still carries its old completion state and differs
-    // from the twin. The arena determines whether a same-canonical twin exists; disk
-    // state (clobbered or not) is irrelevant — stale twins must be collapsed regardless.
+    // Resolve the twin (the existing entry at the destination path, with the exact
+    // mark and the exact sibling name) unconditionally, BEFORE any mutation, while
+    // src still carries its old mark and differs from the twin. The arena determines
+    // whether a same-canonical twin exists; disk state (clobbered or not) is
+    // irrelevant — stale twins must be collapsed regardless.
     EntryId twin = SDMenu::resolvePath(t, rootedMenuPath(destRel).c_str());
 
     // Remove the twin if it exists and is distinct from src.
@@ -168,8 +189,8 @@ bool applyCompletionTransition(SDFileTable& t, const char* sourceRel,
         removed = true;
     }
 
-    // Flip the source entry to its new completion state.
-    t.setCompleted(src, newCompleted);
+    // Give the source entry its new mark.
+    t.setMark(src, newMark);
 
     return removed;
 }

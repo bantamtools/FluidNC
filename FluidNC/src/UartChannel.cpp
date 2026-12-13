@@ -72,6 +72,11 @@ bool UartChannel::realtimeOkay(char c) {
 
 bool UartChannel::lineComplete(char* line, char c) {
     if (_lineedit->step(c)) {
+        // Read before finish(), which restarts the editor and clears it.
+        // Set-only: only takeLineOverflow() clears _lineOverflow.
+        if (_lineedit->overflowed()) {
+            _lineOverflow.store(true);
+        }
         _linelen        = _lineedit->finish();
         _line[_linelen] = '\0';
         strcpy(line, _line);

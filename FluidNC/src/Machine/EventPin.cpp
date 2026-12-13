@@ -6,6 +6,7 @@
 #include "MachineConfig.h"
 
 #include "Driver/fluidnc_gpio.h"
+#include "src/JobRecord.h"  // the operator-hold latch (feed-hold pin)
 
 namespace Machine {
     EventPin::EventPin(Event* event, const char* legend, Pin* pin) : _event(event), _legend(legend), _pin(pin), _locked(false) {}
@@ -15,6 +16,12 @@ namespace Machine {
         EventPin* obj = static_cast<EventPin*>(arg);
         obj->update(active);
         if (active && !obj->_locked) {
+            if (obj->_event == &feedHoldEvent) {
+                // Ruling 12, as the realtime '!': latched before the send, which a full queue
+                // drops. Pin actions run from poll_gpios() in task context, never from an ISR,
+                // so the record's critical section may be taken here.
+                JobRec::instance().onOperatorHoldRequested();
+            }
             protocol_send_event(obj->_event, obj);
         }
     }

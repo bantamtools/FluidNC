@@ -8,6 +8,7 @@
 #include "src/WebUI/InputBuffer.h"  // WebUI::inputBuffer
 #include "src/UartChannel.h"
 #include "src/Event.h"
+#include "src/MacroSlot.h"  // MacroSlot::Queued
 #include <algorithm>
 
 class MacroEvent : public Event {
@@ -23,6 +24,15 @@ extern MacroEvent macro1Event;
 extern MacroEvent macro2Event;
 extern MacroEvent macro3Event;
 
+// Runs macro n under one operation slot claim (spec 2.4.1): false, with nothing queued, unless
+// the machine is Idle and the slot is free. Every macro trigger goes through this.
+// Off the protocol task it refuses (false) and touches nothing (F5).
+bool runMacroClaimed(size_t n);
+
+// F5: runs each macro event deferred off the protocol task; called by protocol_handle_events on
+// the protocol task only.
+void run_deferred_macros();
+
 namespace Machine {
     class Macros : public Configuration::Configurable {
     public:
@@ -36,7 +46,9 @@ namespace Machine {
     public:
         Macros() = default;
 
-        bool run_macro(size_t index);
+        // Queues the macro's lines on WebUI::inputBuffer: Line. Nothing, with nothing pushed,
+        // for a bad index, an empty macro, or a bad or short #xx escape anywhere in it.
+        MacroSlot::Queued run_macro(size_t index);
 
         std::string startup_line(size_t index) {
             if (index >= n_startup_lines) {

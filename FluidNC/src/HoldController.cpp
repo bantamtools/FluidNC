@@ -124,6 +124,11 @@ void protocol_hold_complete() {
 void protocol_do_feedhold(void *arg) {
 
     bool sync = (bool)arg;
+
+    // Ruling 12: a sync hold is the operator's (the machine button, the feed-hold pin, a '!' from any
+    // channel); the API's hold is unsynced. Latched first, before the parking deferral and the
+    // drain, so an API pause that lands during either joins a hold the API cannot resume.
+    if (sync) { JobRec::instance().onOperatorHoldRequested(); }
     
     // Set flag immediately for user feedback (State::Cycle is the internal name for "Run")
     if (sys.state == State::Cycle || sys.state == State::Jog) {
@@ -159,9 +164,12 @@ void protocol_do_feedhold(void *arg) {
             protocol_buffer_synchronize();  // Sync and finish all remaining buffered motions before moving on.
         }
     }
+    // Again after the drain: a resume inside it (J14) cleared the entry latch, and this hold is still the operator's.
+    if (sync) { JobRec::instance().onOperatorHoldRequested(); }
 
     if (runLimitLoop) {
         runLimitLoop = false;  // Hack to stop show_limits()
+        JobRec::instance().onFeedholdIgnored(sync);  // no hold: nothing may inherit this request
         return;
     }
 
@@ -173,11 +181,13 @@ void protocol_do_feedhold(void *arg) {
         case State::CheckMode:
         case State::SafetyDoor:
         case State::Sleep:
+            JobRec::instance().onFeedholdIgnored(sync);  // ruling 12: no later hold inherits this request
             return;  // Do not change the state to Hold
 
         case State::Homing:
             // XXX maybe feedhold should stop homing
             // log_info("Feedhold ignored while homing; use Reset instead");
+            JobRec::instance().onFeedholdIgnored(sync);  // ruling 12, as above
             return;
         case State::Hold:
             break;
@@ -199,6 +209,7 @@ void protocol_do_feedhold(void *arg) {
         case State::Jog:
             protocol_start_holding();
             protocol_cancel_jogging();
+            JobRec::instance().onFeedholdIgnored(sync);  // a jog's cancel settles no hold (no J12)
             return;  // Do not change the state to Hold
     }
     // State::Cycle now sets state above, other cases fall through to here
@@ -268,6 +279,24 @@ static void replay_deferred_resume() {
         sys.deferredResumeRequest = false;
         protocol_send_event(&cycleStartEvent);
     }
+}
+
+bool hold_resume_would_defer() {
+    if (sys.state != State::Hold) {
+        return false;
+    }
+    // The two deferrals protocol_do_cycle_start makes, in its own terms.
+    const bool retracting      = sys.parkingInProgress && !sys.suspend.bit.retractComplete;
+    const bool spindleRestores = sys.suspend.bit.holdComplete && spindle_stop_ovr.value != 0;
+    return retracting || spindleRestores;
+}
+
+bool protocol_api_cycle_start() {
+    if (hold_resume_would_defer()) {
+        return false;
+    }
+    protocol_do_cycle_start();
+    return true;
 }
 
 void protocol_do_cycle_start() {
@@ -447,6 +476,11 @@ void protocol_exec_rt_suspend() {
                                 // lockout a serial `!` takes (protocol_do_feedhold returns early
                                 // while parking, so it never unlocks), so both are mirrored here.
                                 sys.suspend.bit.retractComplete = true;
+                                // d3 J12: the machine is held again. J14 made the record running
+                                // at the cycle start before the unpark; this hold settles it, so
+                                // it reads paused (api_resumable only for a hold the API alone
+                                // asked for, ruling 12) and a resume is the next control.
+                                JobRec::instance().onHoldSettled();
                                 hold_ports().report_realtime_status();
                                 if (config->_control->enter_locked()) {
                                     config->_control->unlock_enter();

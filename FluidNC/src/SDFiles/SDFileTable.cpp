@@ -13,6 +13,7 @@ namespace sdfiles {
 
 struct __attribute__((packed)) SDFileTable::Header {
     uint8_t  flags;
+    uint8_t  mark;  // MarkKind: the leading ✓ or ✗ stripped from the on-disk name
     EntryId  parent;
     uint32_t mtime;
     uint8_t  nameLen;
@@ -22,7 +23,7 @@ struct __attribute__((packed)) SDFileTable::Header {
 namespace {
 constexpr uint8_t kLive      = 1 << 0;
 constexpr uint8_t kIsDir     = 1 << 1;
-constexpr uint8_t kCompleted = 1 << 2;
+// Bit 2 (once kCompleted) is retired: the mark lives in Header::mark.
 constexpr uint8_t kClassShift = 3;
 constexpr uint8_t kClassMask  = 0x3 << kClassShift;
 // Bits 5-7 of a directory's flags form a transitive content mask: bit (kContentShift+c)
@@ -40,7 +41,7 @@ inline uint8_t contentBit(FileClass cls) {
 }  // namespace
 
 SDFileTable::SDFileTable(size_t arenaBytes, uint16_t maxEntries)
-    : _arena(new uint8_t[arenaBytes + 1]),  // +1: zero-flags sentinel for compact()
+    : _arena(new uint8_t[arenaBytes + sizeof(Header)]),  // + a whole sentinel header for compact()
       _entryOffset(new uint32_t[maxEntries]),
       _index(new EntryId[maxEntries]),
       _arenaCap(arenaBytes),
@@ -49,7 +50,15 @@ SDFileTable::SDFileTable(size_t arenaBytes, uint16_t maxEntries)
       _entryCount(0),
       _indexCount(0),
       _sortMode(SortMode::NameAsc) {
-    _arena[arenaBytes] = 0;  // sentinel byte: flags == 0 (not-live) for redirected tombstones
+    // One mark byte per entry (plan ruling 1): at most 800 bytes of the fixed
+    // 24,576-byte arena.
+    static_assert(sizeof(Header) == 9, "an entry costs a nine-byte header plus its name");
+    // The sentinel a dead id is redirected to by compact(): a whole header, so every field of a
+    // dead id reads in bounds (codex-verify #5). Zeroed (not live, no mark, mtime 0, nameLen 0:
+    // an empty name) but for parent, the root, so a parent walk from it ends.
+    Header* sentinel = reinterpret_cast<Header*>(_arena.get() + arenaBytes);
+    std::memset(sentinel, 0, sizeof(Header));
+    sentinel->parent = kRootParent;
 }
 
 // Move transfers the arena buffers and counts; the mutex is non-movable, so the
@@ -111,8 +120,8 @@ const SDFileTable::Header* SDFileTable::headerAt(EntryId id) const {
 EntryId SDFileTable::addEntry(EntryId parent, FileClass cls, bool isDir, uint32_t mtime,
                               const char* rawName) {
     ++_revision;
-    bool        completed = false;
-    const char* canon     = stripCompletion(rawName, completed);
+    MarkKind    mk        = MarkKind::None;
+    const char* canon     = stripMark(rawName, mk);
     size_t      nameLen   = std::strlen(canon);
     if (nameLen > kMaxNameLen) return kInvalidEntry;
     if (_entryCount >= _maxEntries) return kInvalidEntry;
@@ -122,8 +131,9 @@ EntryId SDFileTable::addEntry(EntryId parent, FileClass cls, bool isDir, uint32_
     EntryId id            = _entryCount;
     _entryOffset[id]      = static_cast<uint32_t>(_arenaUsed);
     Header* h             = headerAt(id);
-    h->flags              = kLive | (isDir ? kIsDir : 0) | (completed ? kCompleted : 0) |
+    h->flags              = kLive | (isDir ? kIsDir : 0) |
                             (static_cast<uint8_t>(cls) << kClassShift);
+    h->mark               = static_cast<uint8_t>(mk);
     h->parent             = parent;
     h->mtime              = mtime;
     h->nameLen            = static_cast<uint8_t>(nameLen);
@@ -180,14 +190,9 @@ EntryId SDFileTable::renameEntry(EntryId id, const char* newRawName) {
     }
     return nw;
 }
-void SDFileTable::setCompleted(EntryId id, bool completed) {
+void SDFileTable::setMark(EntryId id, MarkKind m) {
     ++_revision;
-    Header* h = headerAt(id);
-    if (completed) {
-        h->flags |= kCompleted;
-    } else {
-        h->flags &= ~kCompleted;
-    }
+    headerAt(id)->mark = static_cast<uint8_t>(m);
 }
 void SDFileTable::rebuildIndex(SortMode mode) {
     ++_revision;
@@ -273,7 +278,8 @@ EntryId SDFileTable::nextIncompleteFile(EntryId dir, EntryId after) const {
             continue;
         }
         const Header* h = headerAt(id);
-        if ((h->flags & kIsDir) || (h->flags & kCompleted)) continue;
+        if (h->flags & kIsDir) continue;
+        if (static_cast<MarkKind>(h->mark) != MarkKind::None) continue;
         return id;
     }
     return kInvalidEntry;
@@ -306,43 +312,39 @@ void SDFileTable::compact() {
     }
     _arenaUsed = write;
 
-    // Pass 3: redirect tombstoned entries to the zero-flags sentinel byte at
-    // _arenaCap. The constructor allocates _arenaCap+1 bytes and zeroes _arena[_arenaCap],
-    // so reads of headerAt(dead_id)->flags return 0 (not-live) without aliasing live data.
+    // Pass 3: redirect tombstoned entries to the sentinel header at _arenaCap. The
+    // constructor allocates _arenaCap + sizeof(Header) bytes and writes a not-live header with
+    // an empty name and a root parent there, so every field of a dead id reads in bounds
+    // without aliasing live data.
     for (uint16_t id = 0; id < _entryCount; ++id) {
         if (_entryOffset[id] == kDeadMark) {
             _entryOffset[id] = static_cast<uint32_t>(_arenaCap);
         }
     }
 }
-EntryId SDFileTable::findChild(EntryId dir, const char* name) const {
+EntryId SDFileTable::findChild(EntryId dir, const char* name, MarkKind m) const {
     size_t len = std::strlen(name);
     for (uint16_t id = 0; id < _entryCount; ++id) {
         const Header* h = headerAt(id);
         if (!(h->flags & kLive)) continue;
         if (h->parent != dir) continue;
         if (h->nameLen != len) continue;
-        const char* nm = reinterpret_cast<const char*>(h) + sizeof(Header);
-        if (std::memcmp(nm, name, len) == 0) return id;
-    }
-    return kInvalidEntry;
-}
-
-EntryId SDFileTable::findChild(EntryId dir, const char* name, bool completed) const {
-    size_t len = std::strlen(name);
-    for (uint16_t id = 0; id < _entryCount; ++id) {
-        const Header* h = headerAt(id);
-        if (!(h->flags & kLive)) continue;
-        if (h->parent != dir) continue;
-        if (h->nameLen != len) continue;
-        if (static_cast<bool>(h->flags & kCompleted) != completed) continue;
+        if (static_cast<MarkKind>(h->mark) != m) continue;
         const char* nm = reinterpret_cast<const char*>(h) + sizeof(Header);
         if (std::memcmp(nm, name, len) == 0) return id;
     }
     return kInvalidEntry;
 }
 bool SDFileTable::fullPath(EntryId id, char* out, size_t cap,
-                           bool includeCompletionMark) const {
+                           bool includeMark) const {
+    return buildPath(id, out, cap, includeMark ? PathMarks::All : PathMarks::None);
+}
+
+bool SDFileTable::launchPath(EntryId id, char* out, size_t cap) const {
+    return buildPath(id, out, cap, PathMarks::DirsOnly);
+}
+
+bool SDFileTable::buildPath(EntryId id, char* out, size_t cap, PathMarks marks) const {
     if (cap == 0 || id >= _entryCount) return false;
 
     // Collect the ancestor chain id..root (parents are created before children, so
@@ -367,12 +369,13 @@ bool SDFileTable::fullPath(EntryId id, char* out, size_t cap,
         EntryId e = stack[k];
         if (!put("/", 1)) return false;
         const Header* h = headerAt(e);
-        // Re-insert the on-disk checkmark on ANY component carrying the completed
-        // bit, not just the leaf: a directory whose on-disk name begins with the
-        // mark is stored canonical with the bit set, and its files only open when
-        // the path restores the mark on that directory component too.
-        if (includeCompletionMark && (h->flags & kCompleted)) {
-            if (!put(kCompletionPrefix, kCompletionPrefixLen)) return false;
+        // Re-insert the on-disk mark on ANY component that stores one, not just the
+        // leaf: a directory whose on-disk name begins with a mark is stored canonical
+        // with its kind, and its files only open when the path restores the mark on
+        // that directory component too. DirsOnly leaves the leaf (k == 0) bare.
+        if (marks == PathMarks::All || (marks == PathMarks::DirsOnly && k != 0)) {
+            const MarkKind m = static_cast<MarkKind>(h->mark);
+            if (m != MarkKind::None && !put(markPrefix(m), kMarkLen)) return false;
         }
         const char* nm = reinterpret_cast<const char*>(h) + sizeof(Header);
         if (!put(nm, h->nameLen)) return false;
@@ -394,8 +397,8 @@ int SDFileTable::compareNames(EntryId a, EntryId b) const {
 
 bool      SDFileTable::isDir(EntryId id) const { return headerAt(id)->flags & kIsDir; }
 bool      SDFileTable::isLive(EntryId id) const { return headerAt(id)->flags & kLive; }
-bool      SDFileTable::isCompleted(EntryId id) const {
-    return headerAt(id)->flags & kCompleted;
+MarkKind  SDFileTable::mark(EntryId id) const {
+    return static_cast<MarkKind>(headerAt(id)->mark);
 }
 FileClass SDFileTable::fileClass(EntryId id) const {
     return static_cast<FileClass>((headerAt(id)->flags & kClassMask) >> kClassShift);
@@ -421,6 +424,18 @@ void SDFileTable::copyName(EntryId id, char* out, size_t cap) const {
     out[n] = '\0';
 }
 
+void SDFileTable::labelOf(EntryId id, char* out, size_t cap) const {
+    if (cap == 0) return;
+    const MarkKind m   = mark(id);
+    size_t         off = 0;
+    if (m != MarkKind::None) {
+        off = kMarkLen;
+        if (off > cap - 1) off = cap - 1;
+        std::memcpy(out, markPrefix(m), off);
+    }
+    copyName(id, out + off, cap - off);
+}
+
 size_t SDFileTable::liveCount() const {
     size_t n = 0;
     for (uint16_t id = 0; id < _entryCount; ++id) {
@@ -429,13 +444,9 @@ size_t SDFileTable::liveCount() const {
     return n;
 }
 
-const char* SDFileTable::stripCompletion(const char* rawName, bool& completedOut) {
-    if (std::strncmp(rawName, kCompletionPrefix, kCompletionPrefixLen) == 0) {
-        completedOut = true;
-        return rawName + kCompletionPrefixLen;
-    }
-    completedOut = false;
-    return rawName;
+const char* SDFileTable::stripMark(const char* rawName, MarkKind& markOut) {
+    markOut = markOf(rawName);
+    return markOut == MarkKind::None ? rawName : rawName + kMarkLen;
 }
 
 }  // namespace sdfiles

@@ -7,6 +7,7 @@
 
 #include "Types.h"
 
+#include <atomic>
 #include <functional>
 #include <string>
 #include <freertos/FreeRTOS.h>
@@ -113,48 +114,30 @@ enum class ExecAlarm : uint8_t {
     HomingAmbiguousSwitch = 12,
 };
 
-//  Deterministic open of an SD file that was queued to run after an
-// auto-home. Set by the file-run handlers; consumed by Homing::done; the
-// failure/clear hooks discard a pending path so a later $H can't run it.
-void protocol_set_pending_file(const std::string& path, const JobRec::Admission& a);
-void protocol_clear_pending_file();
-void protocol_run_pending_file_after_homing();   // call from Homing::done after _homed
+//  The deterministic open of an SD launch that waited for an auto-home (spec 2.7 step 4):
+// the protocol loop takes a Ready launch for homing (AwaitingHome) and starts the cycle;
+// Homing::done only publishes it (OpenAfterHome, JobRec::onHomingDone): Homing::done can run on
+// wifi_task while [ESP222] pumps events, so the protocol loop alone opens it on its next pass.
+// Homing::fail ends it. A bare $H opens nothing.
+void protocol_on_homing_done();                   // call from Homing::done after _homed
+
 void protocol_on_homing_failed();                 // call from Homing::fail
 
-// Shared auto-home-before-run used by every file launcher (OLED file menu,
-// Run Again/Next/Latest, Studio/serial $SD/Run). Returns true if it started a
-// homing cycle and stashed sdPath to auto-run on completion (caller must NOT
-// open the file itself); false if the caller should open immediately.
-// `a` is the launcher's admission: the post-homing open executes it (spec 5.1).
-bool protocol_home_before_run_if_needed(const char* sdPath, const JobRec::Admission& a);
-
-// execute(handle) for every file launcher (spec 5.1): open `path` (leading
-// slash added) on `fs` as the job admitted as `a`, only through
-// JobLaunch::execute. Opened: the file was started and registered. Stale: the
-// handle was retired (reset, later admission, API cancel); nothing was opened
-// or the opened file was discarded with no side effects, and the launcher
-// reports nothing. OpenFailed: J4 (or J5 when after_homing) ended the record;
+// execute(handle) for every launch (spec 2.7 step 4, 5.1), called only on the protocol task by
+// the loop's launch and the post-homing launch: open the ticket's canonical path (t.spec.path,
+// on SD when t.spec.fs is Sd) as the job admitted as t.handle, with allChannels and LEVEL_ADMIN
+// (ruling 9), only through JobLaunch::execute.
+// Opened: the file was started and registered. Stale: the handle was retired (reset, later
+// admission, API cancel); nothing was opened or the opened file was discarded with no side
+// effects, and the caller reports nothing. OpenFailed: J4 (or J5 when after_homing) ended the record;
 // openErr is the open's error (FsFailedMount for a missing card, InvalidValue
 // for an empty path). OpenFailed also covers the execute-time check (spec 8.4):
-// an API start's media generation or size changed since admission, nothing
+// an SD start's media generation (or an API start's size) changed since admission, nothing
 // was opened, J4 or J5 ended the record, and openErr is FsFailedOpenFile.
 // OpenFailed also covers a throw from startJob() or
 // registration after J3 (Task 22b): J8 ended the record, the file was deleted
 // (its teardown ended), and openErr is FsFailedOpenFile.
-// The path pin of a launch (spec 8.3): the canonical VFS path ("/sd/...",
-// "/littlefs/...") of the file protocol_execute_job_file(fs, path) opens. The
-// one place an admitted path is canonicalised; every launcher passes it to
-// admit/apiAccept, which pin it only when it is on the SD card. Allocates: call
-// it before the admission, never inside a critical section.
-std::string protocol_job_pin_path(const char* fs, const char* path);
-
-JobLaunch::Result protocol_execute_job_file(const char*                fs,
-                                            const char*                path,
-                                            WebUI::AuthenticationLevel auth_level,
-                                            Channel&                   out,
-                                            const JobRec::Admission&   a,
-                                            bool                       after_homing,
-                                            Error&                     openErr);
+JobLaunch::Result protocol_execute_job_file(const JobRec::LaunchTicket& t, bool after_homing, Error& openErr);
 
 extern volatile ExecAlarm rtAlarm;  // Global realtime executor variable for setting various alarms.
 
@@ -196,7 +179,13 @@ extern ArgEvent apiControlEvent;
 
 extern xQueueHandle event_queue;
 
-extern bool pollingPaused;
+// Polling is paused while XModem owns a channel (ProcessSettings.cpp XmodemPause).
+// pollingParked is the poller's acknowledgment: it is set at the top of a pass
+// that saw pollingPaused, before the poller parks, and is never set while the
+// poller is reading input, so a pauser that clears it, sets pollingPaused and
+// then waits for it knows no pass is still reading a channel.
+extern std::atomic<bool> pollingPaused;
+extern std::atomic<bool> pollingParked;
 
 // ( Stage 2) The core-0 poller task handle. Externed so settings handlers that
 // rebuild the OLED menu (which the poller renders) can vTaskSuspend it during the
@@ -223,6 +212,8 @@ void protocol_send_event(Event*, void* arg = 0);
 // false when the event queue is full.
 bool protocol_send_event_checked(Event* evt, void* arg);
 void protocol_handle_events();
+// True on the task protocol_main_loop runs on (or before protocol_init records it).
+bool protocol_on_protocol_task();
 
 inline void protocol_send_event(Event* evt, int arg) {
     protocol_send_event(evt, (void*)arg);

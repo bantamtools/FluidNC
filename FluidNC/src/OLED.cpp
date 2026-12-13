@@ -692,18 +692,13 @@ void OLED::show_menu() {
             _oled->fillRect(0, _header_height + (menu_height * i) + 1, menu_width, menu_height);
             (sel) ? _oled->setColor(BLACK) : _oled->setColor(WHITE);
 
-            char label[sdfiles::kCompletionPrefixLen + sdfiles::kMaxNameLen + 1];
+            char label[kMarkLen + sdfiles::kMaxNameLen + 1];
             if (sdfiles::SDBrowser::isBackRow(row)) {
                 std::snprintf(label, sizeof(label), "%s", BACK_LABEL);
             } else {
                 sdfiles::EntryId id = b.entryAtRow(t, row);
-                size_t off = 0;
-                if (id != sdfiles::kInvalidEntry && t.isCompleted(id)) {
-                    std::memcpy(label, sdfiles::kCompletionPrefix, sdfiles::kCompletionPrefixLen);
-                    off = sdfiles::kCompletionPrefixLen;
-                }
                 if (id != sdfiles::kInvalidEntry) {
-                    t.copyName(id, label + off, sizeof(label) - off);
+                    t.labelOf(id, label, sizeof(label));
                     // Mark directories with a trailing '/' to distinguish them from files.
                     if (t.isDir(id)) {
                         size_t len = std::strlen(label);
@@ -713,7 +708,7 @@ void OLED::show_menu() {
                         }
                     }
                 } else {
-                    label[off] = '\0';
+                    label[0] = '\0';
                 }
             }
             truncated_draw_string(row_text_x, _header_height + (menu_height * i), label, DejaVu_Sans_10, row_right_edge);
