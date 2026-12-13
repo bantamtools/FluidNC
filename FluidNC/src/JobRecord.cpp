@@ -9,6 +9,28 @@
 
 namespace JobRec {
 
+void formatToken(char* out, uint64_t boot_id, uint32_t seq) {
+    static const char hex[] = "0123456789abcdef";
+    size_t            n     = 0;
+    for (int shift = 60; shift >= 0; shift -= 4) {
+        out[n++] = hex[(boot_id >> shift) & 0xF];
+    }
+    out[n++] = '-';
+    // Every digit of the uint32 seq (at most 10): `out` holds kTokenMaxLen + 1 bytes, so no
+    // token is ever cut, and two seqs never format alike (final review, M).
+    char   digits[10];
+    size_t d = 0;
+    do {
+        digits[d++] = static_cast<char>('0' + seq % 10);
+        seq /= 10;
+    } while (seq != 0);
+    static_assert(sizeof(digits) == kTokenMaxLen - 17, "a uint32 has at most 10 decimal digits");
+    while (d > 0) {
+        out[n++] = digits[--d];
+    }
+    out[n] = '\0';
+}
+
 namespace {
 
 State stateOf(const Record& r) {
@@ -44,28 +66,6 @@ bool copyCut(char* dst, size_t cap, const char* src) {
     std::memcpy(dst, src, cut);
     dst[cut] = '\0';
     return true;
-}
-
-void formatToken(char* out, uint64_t boot_id, uint32_t seq) {
-    static const char hex[] = "0123456789abcdef";
-    size_t            n     = 0;
-    for (int shift = 60; shift >= 0; shift -= 4) {
-        out[n++] = hex[(boot_id >> shift) & 0xF];
-    }
-    out[n++] = '-';
-    // Every digit of the uint32 seq (at most 10): `out` holds kTokenMaxLen + 1 bytes, so no
-    // token is ever cut, and two seqs never format alike (final review, M).
-    char   digits[10];
-    size_t d = 0;
-    do {
-        digits[d++] = static_cast<char>('0' + seq % 10);
-        seq /= 10;
-    } while (seq != 0);
-    static_assert(sizeof(digits) == kTokenMaxLen - 17, "a uint32 has at most 10 decimal digits");
-    while (d > 0) {
-        out[n++] = digits[--d];
-    }
-    out[n] = '\0';
 }
 
 int hexVal(char c) {
@@ -471,9 +471,12 @@ void Machine::seenInsertLocked(const char* client_job_id, SeenTag tag, const uin
 
 // Ruling 7: an entry under another tag is OtherOrigin whatever its digest (an API digest is the
 // file's SHA-256, a USB one the path's: never comparable). Only bytes are compared.
-Seen Machine::seenLookupLocked(const uint8_t id[16], SeenTag tag, const uint8_t digest[8]) const {
+Seen Machine::seenLookupLocked(const uint8_t id[16], SeenTag tag, const uint8_t digest[8], uint32_t* admittedAt) const {
     for (size_t i = 0; i < _seenCount; ++i) {
         if (std::memcmp(_seen[i].id, id, sizeof(_seen[i].id)) == 0) {
+            if (admittedAt) {
+                *admittedAt = _seenAdmittedAt[i];
+            }
             if (_seenTag[i] != static_cast<uint8_t>(tag)) {
                 return Seen::OtherOrigin;
             }
@@ -765,8 +768,11 @@ AdmitResult Machine::admitBody(const SlotClaim& claim, Origin o, const UsbStart*
 
 // Spec 4.1 rows 1b-1g and the claim, in one section (K10). Row 1a (the parse) is the caller's; the
 // key is parsed before the section, so the section only compares bytes and installs the claim.
-UsbRow Machine::usbStartRows(const UsbStartQuery& q, const SlotWho& who, bool machine_idle, uint32_t& claimId) {
+UsbRow Machine::usbStartRows(const UsbStartQuery& q, const SlotWho& who, bool machine_idle, uint32_t& claimId, uint32_t* replaySeq) {
     claimId = 0;
+    if (replaySeq) {
+        *replaySeq = 0;
+    }
     uint8_t id[16];
     if (q.digest == nullptr || !uuidKey(q.client_job_id, id)) {
         return UsbRow::Malformed;
@@ -778,8 +784,12 @@ UsbRow Machine::usbStartRows(const UsbStartQuery& q, const SlotWho& who, bool ma
     if (q.seq > _seq) {
         return UsbRow::BaselineAhead;  // 1c: a seq this power-on never issued
     }
-    switch (seenLookupLocked(id, SeenTag::Usb, q.digest)) {
+    uint32_t matchedSeq = 0;
+    switch (seenLookupLocked(id, SeenTag::Usb, q.digest, &matchedSeq)) {
         case Seen::SameDigest:
+            if (replaySeq) {
+                *replaySeq = matchedSeq;  // design 1: the admission that stored this line
+            }
             return UsbRow::Replay;  // 1d: a re-send of the stored line, in any state of its job
         case Seen::OtherDigest:
         case Seen::OtherOrigin:

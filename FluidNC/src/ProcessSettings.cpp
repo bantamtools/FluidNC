@@ -30,6 +30,7 @@
 #include "MacroSlot.h"            // a macro's held claim (spec 2.4.1)
 #include "UsbJobs.h"              // $Job/Start, $Job/Status (spec 4.1, 4.2)
 #include "UsbInfo.h"              // $Api/Info (spec 7.2)
+#include "SyncRules.h"            // $Sync=<nonce> (design 2)
 #include "Machine/Macros.h"       // runMacroClaimed
 #include <optional>
 #include "MediaGen.h"             // BlindHandoff: XModem pauses polling (spec 6.2)
@@ -1036,6 +1037,21 @@ static Error dump_oled(Channel& out) {
     return Error::Ok;
 }
 
+// $Sync=<nonce> (design 2): a fence for any line channel. [SYNC:<nonce>] then ok, the same with
+// verbose errors on or off; a bad nonce is error:81 (or its text) with no line. No side effects.
+static Error sync_command(const char* value, WebUI::AuthenticationLevel, Channel& out) {
+    char        line[SyncRules::kLineCap];
+    const Error e = SyncRules::reply(value, line, sizeof(line));
+    if (e == Error::Ok) {
+        try {
+            send_line(out, new std::string(line), /*droppable=*/false);  // heap: the queue keeps the pointer
+        } catch (...) {
+            // Out of memory: no line; the bare ok tells the client to send a new nonce.
+        }
+    }
+    return e;
+}
+
 static Error setReportInterval(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
     if (!value) {
         uint32_t actual = out.getReportInterval();
@@ -1159,6 +1175,8 @@ void make_user_commands() {
     new UserCommand("SS", "Startup/Show", showStartupLog, anyState);
 
     new UserCommand("RI", "Report/Interval", setReportInterval, anyState);
+    // $Sync=<nonce> (design 2): every channel and every build; Exempt in SlotClassRules (no claim).
+    new UserCommand(nullptr, "Sync", sync_command, anyState);
     // $Job/Start (spec 4.1): local-only (ruling 15: a network channel or a macro is refused), and
     // Exempt in SlotClassRules, so the dispatch takes no claim: its rows take the prep claim.
     (new UserCommand(nullptr, "Job/Start", UsbJobs::start, anyState))->setLocalOnly();

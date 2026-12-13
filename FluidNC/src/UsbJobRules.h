@@ -66,6 +66,12 @@ bool formatJobLine(char* out, size_t cap, int http, const char* body, size_t len
 // not fit `cap` (6 + len + 1 + 1 bytes). `body` is `len` bytes. cap 0 writes nothing.
 bool formatInfoLine(char* out, size_t cap, const char* body, size_t len);
 
+// Design 1: "[JOBSTART:<token>]" into out, NUL-terminated; false, with out[0] = '\0', when the token
+// is empty or the line does not fit `cap`. cap 0 writes nothing.
+bool formatStartLine(char* out, size_t cap, const char* token);
+// "[JOBSTART:" + the longest token + "]" + NUL: 39 bytes.
+constexpr size_t kStartLineCap = 10 + JobRec::kTokenMaxLen + 1 + 1;
+
 // PR 8 ruling 7: $Api/Info's free-space memo. known: a value was read since boot.
 struct SdFreeMemo {
     bool     known = false;
@@ -92,6 +98,9 @@ struct JobStartResult {
     JobRec::UsbRow      row;    // Malformed when the parse failed
     StartPrep::Outcome  prep;   // Installed only when admitted; Busy when step 2 never ran
     JobRec::AdmitResult admit;  // the install's answer; NoSlot when it never ran
+    // Design 1: the job's token, "" unless (row Claimed and prep Installed: the new admission's) or
+    // row Replay (the admission that stored the re-sent line's).
+    char token[JobRec::kTokenMaxLen + 1];
 };
 
 // The whole $Job/Start: parse (1a), digest, rows and claim (1b-1g, one section: usbStartRows, with
@@ -99,32 +108,54 @@ struct JobStartResult {
 // install runs m.admitUsb(claim, {id, digest, size}, recordPath, idleNow(), a, spec). The claim is
 // SlotClaim::adopt(m, claimId); its destructor sets it done on every exit but an install (which
 // converts it to the job's). Nothing of the record is read before the rows (K10): the digest is
-// hashed before the section, which only compares bytes.
+// hashed before the section, which only compares bytes. The token (design 1) is formatted from
+// m.bootId(), read after the rows, and the seq the rows (Replay) or the install (Admitted) reported.
 template <class Prep, class IdleNow>
 JobStartResult jobStart(JobRec::Machine& m, const char* value, size_t len, const JobRec::SlotWho& who, ::State state,
                         Prep&& prep, IdleNow&& idleNow) {
-    JobStartArgs args;
+    JobStartResult res {};  // token "" on every return that does not set it
+    JobStartArgs   args;
     if (!parseJobStart(value, len, args)) {
-        return { Error::InvalidValue, nullptr, JobRec::UsbRow::Malformed, StartPrep::Outcome::Busy, JobRec::AdmitResult::NoSlot };
+        res.err   = Error::InvalidValue;
+        res.text  = nullptr;
+        res.row   = JobRec::UsbRow::Malformed;
+        res.prep  = StartPrep::Outcome::Busy;
+        res.admit = JobRec::AdmitResult::NoSlot;
+        return res;
     }
     uint8_t digest[8];
     pathDigest(args.path, args.path_len, digest);
-    uint32_t             claimId = 0;
-    const JobRec::UsbRow row =
-        m.usbStartRows(JobRec::UsbStartQuery { args.boot_id, args.seq, args.client_job_id, digest }, who, state == ::State::Idle, claimId);
+    uint32_t             claimId   = 0;
+    uint32_t             replaySeq = 0;
+    const JobRec::UsbRow row       = m.usbStartRows(JobRec::UsbStartQuery { args.boot_id, args.seq, args.client_job_id, digest }, who,
+                                                    state == ::State::Idle, claimId, &replaySeq);
+    res.row = row;
     if (row != JobRec::UsbRow::Claimed) {
-        return { rowError(row), row == JobRec::UsbRow::Busy ? busyText(state) : nullptr, row, StartPrep::Outcome::Busy,
-                 JobRec::AdmitResult::NoSlot };
+        res.err   = rowError(row);
+        res.text  = row == JobRec::UsbRow::Busy ? busyText(state) : nullptr;
+        res.prep  = StartPrep::Outcome::Busy;
+        res.admit = JobRec::AdmitResult::NoSlot;
+        if (row == JobRec::UsbRow::Replay) {
+            JobRec::formatToken(res.token, m.bootId(), replaySeq);  // 1d: the stored line's own token
+        }
+        return res;
     }
-    const JobRec::SlotClaim claim = JobRec::SlotClaim::adopt(m, claimId);
-    JobRec::AdmitResult     admit = JobRec::AdmitResult::NoSlot;
+    const JobRec::SlotClaim claim    = JobRec::SlotClaim::adopt(m, claimId);
+    JobRec::AdmitResult     admit    = JobRec::AdmitResult::NoSlot;
+    JobRec::Admission       admitted {};
     auto install = [&](const JobRec::LaunchSpec& spec, const char* recordPath, uint32_t size) -> bool {
-        JobRec::Admission a;
-        admit = m.admitUsb(claim, JobRec::UsbStart { args.client_job_id, digest, size }, recordPath, idleNow(), a, spec);
+        admit = m.admitUsb(claim, JobRec::UsbStart { args.client_job_id, digest, size }, recordPath, idleNow(), admitted, spec);
         return admit == JobRec::AdmitResult::Admitted;
     };
     const StartPrep::Outcome o = prep(claim, args.path, install);
-    return { StartPrep::lineError(o), StartPrep::lineText(o), row, o, admit };
+    res.err                    = StartPrep::lineError(o);
+    res.text                   = StartPrep::lineText(o);
+    res.prep                   = o;
+    res.admit                  = admit;
+    if (o == StartPrep::Outcome::Installed && admit == JobRec::AdmitResult::Admitted) {
+        JobRec::formatToken(res.token, m.bootId(), admitted.seq);  // the new admission's token
+    }
+    return res;
 }
 
 }  // namespace UsbJobRules

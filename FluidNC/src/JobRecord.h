@@ -101,6 +101,10 @@ struct UsbStart {
 // formatToken and ApiV2Rules::parseToken all hold or accept the whole uint32 seq.
 constexpr size_t kTokenMaxLen = 16 + 1 + 10;
 
+// Writes the token of (boot_id, seq) into `out`, which holds kTokenMaxLen + 1 bytes: the record's
+// own form, and $Job/Start's [JOBSTART:...] line's (design 1). Pure: no lock, no state.
+void formatToken(char* out, uint64_t boot_id, uint32_t seq);
+
 struct Record {                  // POD, ledger M53
     char     path[97];           // bare API name (<= 64) or legacy SD path cut to <= 96 bytes
     char     client_job_id[37];  // "" for non-API
@@ -437,7 +441,11 @@ public:
     //     startupPending, rebootPending)                  -> Busy
     //   otherwise: the slot is claimed for `who` with label Prep, claimId = its id -> Claimed
     // claimId is 0 on every answer but Claimed. Nothing else changes on any answer.
-    UsbRow usbStartRows(const UsbStartQuery& q, const SlotWho& who, bool machine_idle, uint32_t& claimId);
+    // replaySeq (design 1), when not null: on Replay only, the seq of the admission that inserted
+    // the matched seen-ID entry (its token is formatToken(bootId(), seq)), read in the same
+    // section, so it holds after the ring has dropped that record; 0 on every other answer.
+    UsbRow usbStartRows(const UsbStartQuery& q, const SlotWho& who, bool machine_idle, uint32_t& claimId,
+                        uint32_t* replaySeq = nullptr);
     // The USB install (spec 4.1, 2.7 step 3): admit's refusals and effects, in admit's order and one
     // section, with origin Usb, u.client_job_id, u.size, has_sha256 0, and the seen-ID insert with tag
     // Usb, u.digest and the new seq. No row is re-checked (K10), so the contract is the caller's:
@@ -809,8 +817,10 @@ private:
     // The admission installs only (apiAccept, admitUsb): an entry for client_job_id with `tag`, the
     // 8-byte `digest` and the admitted record's `seq`. An unusable key inserts nothing.
     void          seenInsertLocked(const char* client_job_id, SeenTag tag, const uint8_t digest[8], uint32_t seq);
-    // The entry for `id`: Unknown, OtherOrigin (another tag), else SameDigest or OtherDigest.
-    Seen          seenLookupLocked(const uint8_t id[16], SeenTag tag, const uint8_t digest[8]) const;
+    // The entry for `id`: Unknown, OtherOrigin (another tag), else SameDigest or OtherDigest. When
+    // admittedAt is not null and an entry matched (any answer but Unknown), *admittedAt = that
+    // entry's _seenAdmittedAt; otherwise it is left untouched.
+    Seen seenLookupLocked(const uint8_t id[16], SeenTag tag, const uint8_t digest[8], uint32_t* admittedAt = nullptr) const;
     bool          findByClientJobIdLocked(const char* id, Record& out) const;  // the live record, then the ring, newest first
     bool          seenAnyTagLocked(const uint8_t id[16]) const;  // `id` is in the set, whatever its tag
     // admit's and admitUsb's one body: `usb` null for Legacy and Menu, else the USB start's fields.

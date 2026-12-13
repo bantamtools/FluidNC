@@ -35,6 +35,21 @@ Error UsbJobs::start(const char* value, WebUI::AuthenticationLevel, Channel& out
     if (r.text != nullptr) {
         log_to(out, r.text);
     }
+    // Design 1: the job's token, as one line before the ok. It reaches the client first because
+    // this handler queues it on this task, and Channel::ack queues the ok on the same task after
+    // the handler returns, into the same FIFO output queue. One heap string (the output task reads
+    // it after this returns) and non-droppable, so it waits for room like the ok rather than being
+    // dropped ahead of it. A failed allocation sends no line; the ok still goes.
+    if (r.token[0] != '\0') {
+        char line[UsbJobRules::kStartLineCap];
+        if (UsbJobRules::formatStartLine(line, sizeof(line), r.token)) {
+            try {
+                send_line(out, new std::string(line), /*droppable=*/false);
+            } catch (...) {
+                // Out of memory: no line.
+            }
+        }
+    }
     return r.err;
 }
 

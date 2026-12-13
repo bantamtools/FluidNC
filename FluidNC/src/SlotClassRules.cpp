@@ -58,6 +58,8 @@ namespace {
         {"Job/Status", Class::Exempt, Class::Exempt, JobRec::SlotLabel::None},
         // PR 8 ruling 5: a read that takes no claim in either form; the handler refuses a value (81).
         {"Api/Info", Class::Exempt, Class::Exempt, JobRec::SlotLabel::None},
+        // Design 2: $Sync=<nonce> is a fence that takes no claim in either form, during any job.
+        {"Sync", Class::Exempt, Class::Exempt, JobRec::SlotLabel::None},
         {"FakeMaxSpindleSpeed", Class::Read, Class::Change, JobRec::SlotLabel::Setting},
         {"FakeLaserMode", Class::Read, Class::Change, JobRec::SlotLabel::Setting},
         {"OLED/Dump", Class::Change, Class::Change, JobRec::SlotLabel::Setting},

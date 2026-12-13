@@ -454,15 +454,29 @@ bool Lineedit::realtime(int c) {
 
 // Returns true when the line is complete
 bool Lineedit::step(int c) {
-    // Regardless of editing mode, ^L turns off editing/echoing
+    // CR, LF and CR LF each end one line, as in Channel::lineComplete: an LF
+    // right after a CR that ended a line is absorbed, so a CR LF host does not
+    // get a second, empty line (and an extra "ok").
+    bool afterCR = lastWasCR;
+    lastWasCR    = false;
+    if (c == '\n' && afterCR) {
+        return false;
+    }
+
+    // Regardless of editing mode, ^L turns off editing/echoing.  It also
+    // cancels a pending escape sequence: otherwise a stranded ESC (or ESC [ n)
+    // would swallow the next control byte, so a host's Ctrl-U, which turns
+    // editing back on, would not erase the line.
     if (c == CTRL('l')) {
-        editing = false;
+        editing  = false;
+        escaping = 0;
         return false;
     }
 
     if (!editing) {
         if (c < ' ') {
             if (c == '\r' || c == '\n') {
+                lastWasCR = c == '\r';
                 return true;
             }
             needs_reecho = true;
@@ -581,6 +595,7 @@ bool Lineedit::step(int c) {
         case '\n':
         case '\r':
             emit('\n');
+            lastWasCR = c == '\r';
             return true;
         case -1:
             return true;

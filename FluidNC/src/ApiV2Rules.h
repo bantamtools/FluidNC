@@ -706,7 +706,8 @@ constexpr size_t kInfoCap  = 1280;  // GET /api/v2/info and $Api/Info (ruling 4)
 // info.features (spec 8), in its order. Strings are only ever added.
 inline constexpr const char* kFeatures[] = { "operation_slot",  "control_any_origin", "usb_jobs",
                                              "job_token_lookup", "run_checks_file",   "usb_info",
-                                             "skip_mark",        "mark_after_motion", "line_integrity" };
+                                             "skip_mark",        "mark_after_motion", "line_integrity",
+                                             "usb_start_token",  "sync" };
 constexpr size_t             kFeatureCount = sizeof(kFeatures) / sizeof(kFeatures[0]);
 
 // d2's comment vocabulary version (semver), reported as info.dialect.comments

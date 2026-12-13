@@ -31,6 +31,7 @@ private:
     bool editing      = false;
     bool needs_reecho = false;
     bool overflow     = false;  // addchar dropped a byte since the last restart()
+    bool lastWasCR    = false;  // the last byte was a CR that ended a line (CR LF ends one line)
 
     char* thisaddr;
     char* startaddr;

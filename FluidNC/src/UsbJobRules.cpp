@@ -197,4 +197,22 @@ bool formatInfoLine(char* out, size_t cap, const char* body, size_t len) {
     return true;
 }
 
+bool formatStartLine(char* out, size_t cap, const char* token) {
+    if (cap == 0) {
+        return false;
+    }
+    out[0] = '\0';
+    static const char head[] = "[JOBSTART:";
+    constexpr size_t  h      = sizeof(head) - 1;
+    const size_t      len    = token == nullptr ? 0 : std::strlen(token);
+    if (len == 0 || len > cap || h + len + 2 > cap) {  // the head, the token, ']' and the NUL
+        return false;
+    }
+    std::memcpy(out, head, h);
+    std::memcpy(out + h, token, len);
+    out[h + len]     = ']';
+    out[h + len + 1] = '\0';
+    return true;
+}
+
 }  // namespace UsbJobRules
