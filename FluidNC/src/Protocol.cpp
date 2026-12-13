@@ -41,6 +41,7 @@
 #ifdef ENABLE_WIFI
 #    include <WiFi.h>
 #endif
+#include "WifiReconnectRecord.h"
 
 #include <filesystem>
 #include <string>
@@ -897,6 +898,18 @@ void start_polling() {
 }
 
 static void check_startup_state() {
+#ifdef ENABLE_WIFI
+    // ( HC-28) A cancel from a settled unsynchronised hold raises no alarm,
+    // so nothing else turns auto-reconnect back on after motion turned it off.
+    // Restore it only if motion turned it off: when it was already off (WiFi
+    // off, or a failed STA join at boot) it must stay off, because the
+    // library's event-driven reconnect (WiFiGeneric.cpp STA_DISCONNECTED) does
+    // not check the WiFi mode and would restart STA. Plain flag set, no driver
+    // call; the wifi_task's periodic retry (STA mode only) does the reconnect.
+    if (wifi_reconnect_record.take_restore()) {
+        WiFi.setAutoReconnect(true);
+    }
+#endif
     // Check for and report alarm state after a reset, error, or an initial power up.
     // NOTE: Sleep mode disables the stepper drivers and position can't be guaranteed.
     // Re-initialize the sleep state as an ALARM mode to ensure user homes or acknowledges.
@@ -1111,6 +1124,7 @@ static void protocol_do_alarm() {
     report_realtime_status(allChannels);
 #ifdef ENABLE_WIFI
     WiFi.setAutoReconnect(true);
+    wifi_reconnect_record.reenabled();
     if (WiFi.status() != WL_CONNECTED) {
         WiFi.reconnect();
     }
@@ -1342,6 +1356,7 @@ void protocol_do_cycle_stop() {
                 sys.state         = State::Idle;
 #ifdef ENABLE_WIFI
                 WiFi.setAutoReconnect(true);
+                wifi_reconnect_record.reenabled();
                 if (WiFi.status() != WL_CONNECTED) {
                     WiFi.reconnect();
                 }
@@ -1632,6 +1647,10 @@ static void protocol_do_enter() {
     // at click-detection time so it covers all action handlers.
     if (config && config->_oled) {
         config->_oled->drop_pending_encoder();
+    }
+
+    if (config && config->_oled && config->_oled->saver_swallow_input()) {
+        return;
     }
 
     // Check if parking is in progress
@@ -2048,6 +2067,8 @@ static void protocol_do_enter() {
                     free(sel->display_name);
                     sel->display_name = strdup("\xE2\x9C\x93" " Completed files: ON");
                     config->_oled->refresh_display(true);  // menu-only redraw
+                } else if (config->_oled->_menu->selected_screensaver_index() >= 0) {
+                    config->_oled->_menu->set_screensaver_timeout_index(config->_oled->_menu->selected_screensaver_index());
                 // : Next File Ordering submenu taps. Each option
                 // appears under one of two display_name labels (chosen
                 // "✓ Foo" vs. unchosen "   Foo" with 3-space pad);

@@ -76,6 +76,7 @@ public:
     }
     const float* hostsim_restore_target() const { return restore_target; }
     const float* hostsim_parking_target() const { return parking_target; }
+    float        hostsim_retract_waypoint() const { return retract_waypoint; }
 #endif
 
     // Configuration handlers.

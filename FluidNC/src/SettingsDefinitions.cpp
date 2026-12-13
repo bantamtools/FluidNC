@@ -1,5 +1,6 @@
 #include "SettingsDefinitions.h"
 #include "Config.h"
+#include "Screensaver.h"
 
 StringSetting* config_filename;
 
@@ -16,6 +17,8 @@ EnumSetting* message_level;
 EnumSetting* completion_marking;
 
 EnumSetting* next_file_ordering;
+
+EnumSetting* screensaver_timeout;
 
 enum_opt_t messageLevels = {
     // clang-format off
@@ -36,6 +39,14 @@ enum_opt_t nextFileOrderingOptions = {
     { "A_to_Z", 2 },
     { "Z_to_A", 3 },
 };
+
+// Maps each Screensaver::Timeout wire string to its numeric value.
+static enum_opt_t screensaverTimeoutOptions;
+static void       build_screensaver_timeout_options() {
+    for (int i = 0; i < Screensaver::kTimeoutCount; i++) {
+        screensaverTimeoutOptions[Screensaver::timeout_wire(static_cast<Screensaver::Timeout>(i))] = static_cast<int8_t>(i);
+    }
+}
 
 void make_coordinate(CoordIndex index, const char* name) {
     float coord_data[MAX_N_AXIS] = { 0.0 };
@@ -78,6 +89,11 @@ void make_settings() {
         "Next File Ordering for Plot Next",
         EXTENDED, WG, NULL, "Bantam/NextFileOrdering",
         0 /* default Oldest */, &nextFileOrderingOptions, NULL);
+
+    build_screensaver_timeout_options();
+    screensaver_timeout = new EnumSetting(
+        "OLED Screensaver Timeout", EXTENDED, WG, NULL, "Bantam/ScreensaverTimeout",
+        static_cast<int8_t>(Screensaver::kDefaultTimeout), &screensaverTimeoutOptions, NULL);
 
     config_filename = new StringSetting("Name of Configuration File", EXTENDED, WG, NULL, "Config/Filename", "config.yaml", 1, 50, NULL);
 

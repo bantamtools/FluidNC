@@ -36,6 +36,12 @@ namespace MotorDrivers {
     }
 
     void TMC2209Driver::config_motor() {
+        // init() leaves tmc2209 null when it did not run (hardware init is skipped in
+        // ConfigAlarm, but $MI still reaches here) or found no uart section.
+        if (!tmc2209) {
+            _has_errors = true;
+            return;
+        }
         tmc2209->begin();
         TrinamicBase::config_motor();
     }

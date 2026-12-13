@@ -60,5 +60,7 @@ namespace Stepper {
 #ifdef PAUSESIM
     // Host simulator only: read-only view of the file-static segment prep state.
     const st_prep_t& debug_prep();
+    // Host simulator only: segments published to the ISR with n_step == 0.
+    extern uint32_t debug_zero_step_segments;
 #endif
 }

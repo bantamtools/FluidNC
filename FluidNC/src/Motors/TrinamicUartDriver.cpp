@@ -10,6 +10,7 @@
 */
 
 #include "TrinamicUartDriver.h"
+#include "TrinamicUartNum.h"
 
 #include "../Machine/MachineConfig.h"
 #include "../Uart.h"
@@ -18,6 +19,18 @@
 #include <atomic>
 
 namespace MotorDrivers {
+
+    // AfterParse runs once the whole YAML layer is parsed, so a uartN section that
+    // appears after the motors is already in config->_uarts. A failed Assert lands
+    // in ConfigAlarm and hardware init is skipped, so init() never indexes
+    // _uarts[] out of bounds and config_motor() never runs with a null stepper.
+    void TrinamicUartDriver::afterParse() {
+        StandardStepper::validate();
+        Assert(_uart_num != -1, "TrinamicUartDriver must set uart_num: ");
+        auto check = TrinamicUartNum::check(_uart_num, config->_uarts, MAX_N_UARTS);
+        Assert(check != TrinamicUartNum::Check::OutOfRange, "uart_num must be 1..%d; %d is out of range", MAX_N_UARTS - 1, _uart_num);
+        Assert(check != TrinamicUartNum::Check::MissingSection, "uart_num: %d has no uart%d section", _uart_num, _uart_num);
+    }
 
     void TrinamicUartDriver::init() {
         _uart = config->_uarts[_uart_num];

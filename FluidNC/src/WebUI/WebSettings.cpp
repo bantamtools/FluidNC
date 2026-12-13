@@ -715,7 +715,7 @@ namespace WebUI {
 
     static Error renameObject(const char* fs, char* parameter, AuthenticationLevel auth_level, Channel& out) {
         auto opath = strchr(parameter, '>');
-        if (*opath == '\0') {
+        if (opath == nullptr) {  // No "old>new" separator (also an empty parameter)
             return Error::InvalidValue;
         }
         const char* ipath = parameter;
@@ -730,6 +730,12 @@ namespace WebUI {
             // or falls back to full rescan for directory rename.
             sd_files_renamed(inPath.c_str(), outPath.c_str());
         } catch (const Error err) {
+            log_error_to(out, "Cannot rename " << ipath << " to " << opath);
+            return Error::FsFailedRenameFile;
+        } catch (const std::filesystem::filesystem_error&) {
+            // FluidPath throws this when the SD card is inaccessible, and
+            // std::filesystem::rename throws it on failure (e.g. a missing source).
+            // Nothing above this command catches it.
             log_error_to(out, "Cannot rename " << ipath << " to " << opath);
             return Error::FsFailedRenameFile;
         }

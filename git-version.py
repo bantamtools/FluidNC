@@ -55,8 +55,8 @@ else:
 # Grbl-classic reports "1.1h"; grblHAL reports "1.1f"; FluidNC reports "1.1".
 # We speak Grbl 1.1 protocol semantics, so this is hardcoded to "1.1".
 grbl_version = "1.1"
-git_info = '%s%s' % (tag.lstrip('v'), rev)
-git_info_short = '%s' % (tag.replace('bantam_', '').lstrip('v'))
+git_info = '%s%s' % (tag.replace('bantam-', '').lstrip('v'), rev)
+git_info_short = '%s' % (tag.replace('bantam-', '').replace('bantam_', '').lstrip('v'))
 
 provisional = "FluidNC/src/version.cxx"
 final = "FluidNC/src/version.cpp"

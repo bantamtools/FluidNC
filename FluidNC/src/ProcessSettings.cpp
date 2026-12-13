@@ -5,6 +5,7 @@
 
 #include "Machine/MachineConfig.h"
 #include "Configuration/RuntimeSetting.h"
+#include "Configuration/BootOnlyKeys.h"
 #include "Configuration/AfterParse.h"
 #include "Configuration/Validator.h"
 #include "Configuration/ParseException.h"
@@ -1021,6 +1022,18 @@ Error do_command_or_setting(const char* key, char* value, WebUI::AuthenticationL
     // If value is not NULL, but the string is empty, that is the form
     // $key= with nothing following the = .  It is important to distinguish
     // those cases so that you can say "$N0=" to clear a startup line.
+
+    // planner_blocks and stepping/segments size rings allocated once at boot;
+    // the planner and stepper wrap indices with the live value, so changing it
+    // without reallocating overflows the heap arrays. Reject the write before
+    // RuntimeSetting assigns it: the stepper ISR reads _segments, so assigning
+    // and rolling back is not safe. Reads still work.
+    if (value && is_boot_only_config_key(key)) {
+        // Reply to the requester only: a broadcast [MSG:ERR] becomes a Critical OLED
+        // popup that would swallow the next physical Pause press.
+        log_error_to(out, key << " can only be changed in the config file (restart required)");
+        return Error::ConfigurationInvalid;
+    }
 
     // First search the yaml settings by name. If found, set a new
     // value if one is given, otherwise display the current value

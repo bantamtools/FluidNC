@@ -30,10 +30,7 @@ namespace MotorDrivers {
         // Configuration handlers:
         void validate() override { StandardStepper::validate(); }
 
-        void afterParse() override {
-            StandardStepper::validate();
-            Assert(_uart_num != -1, "TrinamicUartDriver must set uart_num: ");
-        }
+        void afterParse() override;
 
         void group(Configuration::HandlerBase& handler) override {
             handler.item("addr", _addr);

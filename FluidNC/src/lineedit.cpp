@@ -207,7 +207,10 @@ void Lineedit::forward_word() {
 void Lineedit::kill_forward() {
     char* p = killbuf;
     while (thisaddr < endaddr) {
-        *p++ = *thisaddr;
+        // Delete to end of line, but keep only what fits in killbuf.
+        if (p < killbuf + sizeof(killbuf) - 1) {
+            *p++ = *thisaddr;
+        }
         forward_char();
         erase_char();
     }
@@ -389,6 +392,15 @@ void Lineedit::show_realtime_command(const char* s) {
 }
 
 // public
+
+void Lineedit::reset() {
+    // Interactive editing mode (editing) is deliberately sticky across a
+    // reset: a host that turned it on (Studio sends ESC [ C on connect) does
+    // not resend that on Ctrl-X.  History is kept as well.
+    restart();
+    nmatches  = 0;
+    thismatch = 0;
+}
 
 int Lineedit::finish() {
     int length = (int)(endaddr - startaddr);

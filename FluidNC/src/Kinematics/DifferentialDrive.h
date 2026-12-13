@@ -33,6 +33,7 @@ namespace Kinematics {
         ~DifferentialDrive() {}
 
     private:
+        plan_line_data_t z_replay_pldata(const plan_line_data_t* current) const;
 
         // State
         float m_heading; // last accepted forward angle (radians)
@@ -54,7 +55,7 @@ namespace Kinematics {
         bool m_have_captured_z;
         float m_captured_z_target;
         float m_captured_z_prev;
-        plan_line_data_t* m_captured_z_pldata;
+        plan_line_data_t m_captured_z_pldata{}; // owned copy: the caller's planner data is a stack local of gc_execute_line
         // state for turn-balancing
         float m_total_turn_angle;
 

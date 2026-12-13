@@ -37,7 +37,7 @@ namespace Kinematics {
         m_have_captured_z = false;
         m_captured_z_target = 0.0;
         m_captured_z_prev = 0.0;
-        m_captured_z_pldata = NULL;
+        m_captured_z_pldata = {};
         m_total_turn_angle = 0.0;
         init_position();
     }
@@ -80,7 +80,7 @@ namespace Kinematics {
                 motors[Z_AXIS] = position[Z_AXIS]; // don't move
                 m_captured_z_target = target[Z_AXIS];
                 m_captured_z_prev = position[Z_AXIS];
-                m_captured_z_pldata = pl_data;
+                m_captured_z_pldata = *pl_data;
                 m_have_captured_z = true;
             } else {
                 motors[Z_AXIS] = target[Z_AXIS];
@@ -135,7 +135,8 @@ namespace Kinematics {
             for (size_t axis = Z_AXIS+1; axis < n_axis; axis++) {
                 motors[axis] = position[axis]; // keep anything else at current values for this extra move
             }
-            if (!mc_move_motors(motors, m_captured_z_pldata)) { // execute Z up move
+            plan_line_data_t replay = z_replay_pldata(pl_data);
+            if (!mc_move_motors(motors, &replay)) { // execute Z up move
                 return false;
             }
         } else {
@@ -179,7 +180,8 @@ namespace Kinematics {
             motors[Z_AXIS] = m_captured_z_target;
             //m_have_captured_z = false; // clear flag preemptively so we don't try to do this again
             // note - now keeping captured Z to raise for following large turns, until next explicit Z up
-            if (!mc_move_motors(motors, m_captured_z_pldata)) { // execute Z down move
+            plan_line_data_t replay = z_replay_pldata(pl_data);
+            if (!mc_move_motors(motors, &replay)) { // execute Z down move
                 return false;
             }
         }
@@ -205,6 +207,17 @@ namespace Kinematics {
         m_motor_left = m_next_left;
         m_motor_right = m_next_right;
         return true;
+    }
+
+    // Planner data for a replayed (delayed) Z move. Only the rate comes from the
+    // captured Z line; everything else (jog flag, feed-override and system-motion
+    // flags, spindle, coolant, line number) belongs to the line being executed now.
+    plan_line_data_t DifferentialDrive::z_replay_pldata(const plan_line_data_t* current) const {
+        plan_line_data_t replay   = *current;
+        replay.feed_rate          = m_captured_z_pldata.feed_rate;
+        replay.motion.rapidMotion = m_captured_z_pldata.motion.rapidMotion;
+        replay.motion.inverseTime = m_captured_z_pldata.motion.inverseTime;
+        return replay;
     }
 
     void DifferentialDrive::motors_to_cartesian(float* cartesian, float* motors, int n_axis) {

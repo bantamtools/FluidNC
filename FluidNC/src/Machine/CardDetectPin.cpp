@@ -43,6 +43,9 @@ namespace Machine {
         } else {
             sd_set_card_present(true);
             sd_mount();
+            if (config->_oled) {
+                config->_oled->saver_wake();
+            }
             // Check for wifi_setup.txt after mount (may reboot)
             check_wifi_setup_file();
         }

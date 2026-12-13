@@ -133,6 +133,7 @@ namespace WebUI {
         static WSChannel* getWSChannel(int pageid);
 
     public:
+        static bool isLive(uint8_t num, const WSChannel* channel);  // (HC-24) pointer compare only
         static void removeChannel(WSChannel* channel);
         static void removeChannel(uint8_t num);
         static void removeAllChannels();

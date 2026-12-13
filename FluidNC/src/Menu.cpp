@@ -2,6 +2,7 @@
 #include "CompletionMark.h"        // : kPrefixLen, has_completion_prefix
 #include "Machine/MachineConfig.h"
 #include "SettingsDefinitions.h"   // : completion_marking
+#include "Screensaver.h"
 #include "WebUI/WifiConfig.h"
 #include "SDFiles/MenuSortConfig.h"   // menuSortMode for the live re-sort
 #include "SDFiles/NextRunFile.h"
@@ -32,6 +33,7 @@ Menu::Menu()
     _homing_choice_menu = new struct ListType;
     _wifi_info_menu = new struct ListType;
     _next_file_ordering_menu = new struct ListType;
+    _screensaver_menu = new struct ListType;
     // _fw_update_menu = new struct ListType;
 
     // Initialize the menus
@@ -48,6 +50,7 @@ Menu::Menu()
     init(_homing_choice_menu, _jogging_menu);
     init(_wifi_info_menu, _settings_menu);
     init(_next_file_ordering_menu, _settings_menu);
+    init(_screensaver_menu, _settings_menu);
 
     // Set main menu as current
     _current_menu = _main_menu;
@@ -66,6 +69,7 @@ Menu::Menu()
     strcpy(_run_menu->title, "Run Menu");
     strcpy(_wifi_info_menu->title, "WiFi Status");
     strcpy(_next_file_ordering_menu->title, "Next File Ordering");
+    strcpy(_screensaver_menu->title, "Screensaver");
 
     _recent_file_is_new_upload = false;
 
@@ -93,6 +97,7 @@ Menu::~Menu() {
     remove_entries(_homing_choice_menu);
     remove_entries(_wifi_info_menu);
     remove_entries(_next_file_ordering_menu);
+    remove_entries(_screensaver_menu);
 
     // Deallocate memory for the menus
     delete(_version_menu);
@@ -108,6 +113,7 @@ Menu::~Menu() {
     delete(_homing_choice_menu);
     delete(_wifi_info_menu);
     delete(_next_file_ordering_menu);
+    delete(_screensaver_menu);
 }
 
 // Returns true if the current menu is the files menu
@@ -942,6 +948,7 @@ void Menu::build(void) {
     // : pre-populate the Next File Ordering submenu so it's
     // ready when the user enters it.
     build_next_file_ordering_menu();
+    build_screensaver_menu();
 
     // Back buttons for settings submenus (only added once during build)
     add_entry(_config_menu, NULL, NULL, BACK_LABEL);
@@ -1034,6 +1041,7 @@ void Menu::build_settings_menu() {
     // ambiguous than plain "Next File Ordering".
     add_entry(_settings_menu, _next_file_ordering_menu, NULL,
               "\"Next File\" Ordering");
+    add_entry(_settings_menu, _screensaver_menu, NULL, "Screensaver");
     if (config->getMachineType() == Machine::MachineType::EggBot ||
         config->getMachineType() == Machine::MachineType::WaterColorBot) {
         add_entry(_settings_menu, NULL, NULL, "Z Calibration Position");
@@ -1143,6 +1151,70 @@ void Menu::set_next_file_ordering_index(int index) {
     }
 }
 
+// Formats a screensaver submenu label: a leading check mark for the chosen entry, or
+// three spaces otherwise (the check glyph renders wider than one space on the OLED).
+void Menu::format_screensaver_label(int index, bool chosen, char* out, size_t out_size) {
+    snprintf(out, out_size, "%s%s", chosen ? "\xE2\x9C\x93 " : "   ",
+             Screensaver::timeout_label(static_cast<Screensaver::Timeout>(index)));
+}
+
+// Back plus one entry per timeout value; the entry for the configured timeout is checked.
+void Menu::build_screensaver_menu() {
+    add_entry(_screensaver_menu, NULL, NULL, BACK_LABEL);
+    int cur = static_cast<int>(Screensaver::configured_timeout());
+    for (int i = 0; i < Screensaver::kTimeoutCount; i++) {
+        char label[32];
+        format_screensaver_label(i, i == cur, label, sizeof(label));
+        add_entry(_screensaver_menu, NULL, NULL, label);
+    }
+}
+
+int Menu::selected_screensaver_index() {
+    if (_current_menu != _screensaver_menu) {
+        return -1;
+    }
+    ListNodeType* node = _screensaver_menu->head;
+    if (node == nullptr) {
+        return -1;
+    }
+    node = node->next;  // skip Back
+    for (int i = 0; i < Screensaver::kTimeoutCount && node != nullptr; i++, node = node->next) {
+        if (node->selected) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+void Menu::set_screensaver_timeout_index(int index) {
+    if (index < 0 || index >= Screensaver::kTimeoutCount) {
+        log_warn("set_screensaver_timeout_index: out-of-range " << index);
+        return;
+    }
+    if (screensaver_timeout == nullptr) {
+        log_warn("set_screensaver_timeout_index: setting not initialized");
+        return;
+    }
+
+    screensaver_timeout->setStringValue(const_cast<char*>(Screensaver::timeout_wire(static_cast<Screensaver::Timeout>(index))));
+
+    ListNodeType* node = _screensaver_menu->head;
+    if (node == nullptr) {
+        return;
+    }
+    node = node->next;  // skip Back
+    for (int i = 0; i < Screensaver::kTimeoutCount && node != nullptr; i++, node = node->next) {
+        char label[32];
+        format_screensaver_label(i, i == index, label, sizeof(label));
+        free(node->display_name);
+        node->display_name = strdup(label);
+    }
+
+    if (config && config->_oled) {
+        config->_oled->refresh_display(true);
+    }
+}
+
 // Rebuilds only the settings menu entries, preserving file lists
 // and all other menu state. Uses non-recursive remove_entries()
 // which frees link nodes but not child submenus.
@@ -1225,6 +1297,7 @@ void Menu::rebuild(void) {
     remove_entries(_homing_choice_menu);
     remove_entries(_wifi_info_menu);
     remove_entries(_next_file_ordering_menu);  // 
+    remove_entries(_screensaver_menu);
 
     // Rebuild the menu structure with current config
     build();

@@ -21,6 +21,7 @@
 #include "Logging.h"  // log_info
 #include "Machine/MachineConfig.h"
 #include "Spindles/Spindle.h"
+#include "WifiReconnectRecord.h"
 #ifdef ENABLE_WIFI
 #    include <WiFi.h>
 #endif
@@ -37,6 +38,7 @@ namespace {
     void fw_wifi_resume() {
 #    ifdef ENABLE_WIFI
         WiFi.setAutoReconnect(true);
+        wifi_reconnect_record.reenabled();
         if (WiFi.status() != WL_CONNECTED) {
             WiFi.reconnect();
         }
@@ -76,6 +78,8 @@ void set_hold_ports(const HoldPorts& p) { host_ports = p; }
 #endif
 
 SpindleStop spindle_stop_ovr;
+
+WifiReconnectRecord wifi_reconnect_record;
 
 void protocol_start_holding() {
     if (!(sys.suspend.bit.motionCancel || sys.suspend.bit.jogCancel)) {  // Block, if already holding.
@@ -182,6 +186,7 @@ void protocol_do_initiate_cycle() {
     if ((pb = plan_get_current_block()) && !sys.suspend.bit.motionCancel) {
         sys.suspend.value = 0;  // Break suspend state.
 #ifdef ENABLE_WIFI
+        wifi_reconnect_record.motion_disabled(WiFi.getAutoReconnect());  // ( HC-28)
         WiFi.setAutoReconnect(false);
 #endif
         sys.state         = pb->is_jog ? State::Jog : State::Cycle;

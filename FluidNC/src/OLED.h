@@ -6,6 +6,7 @@
 #include "SSD1306_I2C.h"
 #include "Limits.h"
 #include "Menu.h"
+#include "Screensaver.h"
 
 #include <string>
 #include <vector>
@@ -235,7 +236,9 @@ public:
 
     void init();
     void refresh_display(bool menu_only = false);
-    void processDisplayRefresh();  // Process deferred display updates
+    // Processes deferred display updates. tick_saver runs the screensaver check; only
+    // the polling task's direct calls pass true, so the check has a single caller.
+    void processDisplayRefresh(bool tick_saver = true);
     void clear();
     void popup_msg(const std::string& msg, int dly = 2000, bool preserve_header = true,
                    PopupLevel level = PopupLevel::Normal);
@@ -331,7 +334,17 @@ public:
     void makeImmutable() { _immutable = true; }
     void setStartupConfigWarning() { _startupConfigWarning = true; }
 
+    // Screensaver input hooks. saver_swallow_input() returns true when the input
+    // only woke the display and must not be acted on.
+    bool saver_swallow_input() { return _saver.on_user_input(); }
+    void saver_wake() { _saver.on_wake_event(); }
+
 private:
+    static uint32_t         saver_clock();  // millis(), defined in OLED.cpp
+    Screensaver::Controller _saver { saver_clock };
+    Screensaver::Glider     _glider;
+    uint32_t                _saver_session = 0;
+
     // BusyScreen private helpers
     void showBusyDisplay();               // Render the busy screen content
     void showBusyUpload();                // Render upload progress page

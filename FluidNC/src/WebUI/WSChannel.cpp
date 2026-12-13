@@ -201,7 +201,20 @@ namespace WebUI {
         // genuinely disconnected socket (canSend<0) reaps the channel. The host
         // re-polls and the heartbeat re-emits on the next state edge once heap
         // recovers — so a heap dip no longer drops the link.
-        int stat = _server->canSend(_clientNum);
+        //
+        // (HC-24) canSend() and the server's sendTXT() can each fire WStype_DISCONNECTED
+        // synchronously for this client (arduinoWebSockets clientIsConnected() ->
+        // clientDisconnect()). That runs WSChannels::removeChannel(num), which queues this
+        // channel for deletion, and the poller may free it before we resume. So cache the
+        // client number, and after each callback-capable call confirm the map still maps
+        // it to this channel (a pointer compare, never a dereference) before touching
+        // `this` again. A -1 from canSend() with the channel still live is a select()
+        // error with no callback: the channel must still be reaped below.
+        const uint8_t num  = _clientNum;
+        int           stat = _server->canSend(num);
+        if (!WSChannels::isLive(num, this)) {
+            return false;  // DISCONNECTED ran inside canSend(); `this` may be freed
+        }
         if (stat < 0) {
             _dead = true;
             log_debug("WebSocket is dead; closing");
@@ -211,15 +224,23 @@ namespace WebUI {
         if (stat == 0) {
             return false;  // transient back-pressure — skip, do NOT kill
         }
-        if (!_server->sendTXT(_clientNum, s.c_str())) {
+        bool ok = _server->sendTXT(num, s.c_str());
+        if (!WSChannels::isLive(num, this)) {
+            return false;  // DISCONNECTED ran inside sendTXT(); `this` may be freed
+        }
+        if (!ok) {
 #ifdef DEBUG_HEAP_INSTRUMENTATION
             // canSend said writable but the write still failed -> genuinely dead.
             // (/ attribution, debug-gated) capture heap state at this
-            // (now-rare) drop.
-            log_info("WS-DROP sendTXT cn=" << (int)_clientNum
-                     << " canSend=" << _server->canSend(_clientNum)
+            // (now-rare) drop. (HC-24) This canSend() can also fire DISCONNECTED, so
+            // log only locals and re-check liveness before touching `this`.
+            int cs = _server->canSend(num);
+            log_info("WS-DROP sendTXT cn=" << (int)num << " canSend=" << cs
                      << " freeInternal=" << heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
                      << " largestInternal=" << heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+            if (!WSChannels::isLive(num, this)) {
+                return false;
+            }
 #endif
             _dead = true;
             log_debug("WebSocket is unresponsive; closing");
@@ -243,6 +264,11 @@ namespace WebUI {
 
     WSChannel::~WSChannel() {}
 
+    // (HC-24) Every insert/erase of _wsChannels must run on the wifi_task (WS server
+    // loop() callbacks, HTTP handlers, sendPing, and Web_Server::end() via
+    // WiFiConfig::lifecycleService(); boot-time end() runs before the wifi_task exists).
+    // WSChannel::sendTXT's isLive() re-check is only sound under that rule: if any code
+    // ever mutates or reads this map from another task, it becomes a data race.
     std::map<uint8_t, WSChannel*> WSChannels::_wsChannels;
     std::list<WSChannel*>         WSChannels::_webWsChannels;
 
@@ -267,6 +293,14 @@ namespace WebUI {
         }
         _lastWSChannel = wsChannel;
         return wsChannel;
+    }
+
+    // (HC-24) True if client `num` is still registered to `channel`. Compares pointers
+    // only and never dereferences either, so it is safe to call with a `channel` that
+    // may already have been freed. wifi_task only (see _wsChannels above).
+    bool WSChannels::isLive(uint8_t num, const WSChannel* channel) {
+        auto it = _wsChannels.find(num);
+        return it != _wsChannels.end() && it->second == channel;
     }
 
     void WSChannels::removeChannel(uint8_t num) {
@@ -389,9 +423,14 @@ namespace WebUI {
                         // send message to client
                         _webWsChannels.push_front(wsChannel);
                         wsChannel->sendTXT(s);
-                        s = "ACTIVE_ID:";
-                        s += std::to_string(wsChannel->id());
-                        wsChannel->sendTXT(s);
+                        // (HC-24) The send above can fire DISCONNECTED and free the
+                        // channel. Use the local num (== id()) and skip only the second
+                        // send if the channel is gone; the pause re-emit below still runs.
+                        if (isLive(num, wsChannel)) {
+                            s = "ACTIVE_ID:";
+                            s += std::to_string(num);
+                            wsChannel->sendTXT(s);
+                        }
                     }
                     //  WiFi reconnect recovery: a fresh WS channel means a
                     // (re)connecting host. If we are paused with a cached

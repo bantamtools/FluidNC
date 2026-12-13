@@ -328,6 +328,11 @@ void Stepper::parking_setup_buffer() {
 void Stepper::parking_restore_buffer() {
     // Restore step execution data and flags of partially completed block, if necessary.
     if (prep.recalculate_flag.holdPartialBlock) {
+        // Whole-flag assignment, as upstream Grbl does: drop `parking` (and any
+        // decelOverride) so the resumed block load clears every flag. Left set,
+        // holdPartialBlock outlived the job and the next park from a drained
+        // planner saved and restored a stale, zero-step block (HC-07).
+        prep.recalculate_flag                  = {};
         st_prep_block                          = &st_block_buffer[prep.last_st_block_index];
         prep.st_block_index                    = prep.last_st_block_index;
         prep.steps_remaining                   = prep.last_steps_remaining;
@@ -765,6 +770,13 @@ void Stepper::prep_buffer() {
         auto lastseg        = segment_next_head;
         segment_next_head   = segment_next_head >= (config->_stepping->_segments - 1) ? 0 : segment_next_head + 1;
         segment_buffer_head = lastseg;
+#ifdef PAUSESIM
+        // Host simulator only: count published segments that carry no step
+        // (HC-07). The legitimate hold-end zero returns above, unpublished.
+        if (prep_segment->n_step == 0) {
+            ++debug_zero_step_segments;
+        }
+#endif
 
         // Safety check in case pl_block was cleared by terminal commands during execution
         if (pl_block == NULL) {
@@ -818,6 +830,8 @@ float Stepper::get_realtime_rate() {
 }
 
 #ifdef PAUSESIM
+uint32_t Stepper::debug_zero_step_segments = 0;
+
 // Host simulator only (env:pausesim): read-only view of the file-static segment
 // prep state so a test can assert on ramp_type / current_speed. Compiled out of
 // firmware.

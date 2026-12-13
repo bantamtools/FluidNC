@@ -87,6 +87,11 @@ public:
     bool step(int c);
     bool realtime(int c);
 
+    // reset() discards the line being collected and any partial escape
+    // sequence or completion state, as after a Ctrl-X reset.  Interactive
+    // editing mode (editing) is sticky across reset, and history is kept.
+    void reset();
+
     // empty() returns true when no characters have been accumulated into
     // the current line buffer.  Used by Channel subclasses that delegate
     // line accumulation to Lineedit to answer Channel::lineEmpty().

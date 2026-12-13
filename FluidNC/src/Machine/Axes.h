@@ -8,6 +8,9 @@
 #include "Axis.h"
 #include "../EnumItem.h"
 
+#include <atomic>
+#include <cstdint>
+
 namespace MotorDrivers {
     class MotorDriver;
 }
@@ -15,8 +18,17 @@ namespace MotorDrivers {
 namespace Machine {
     class Axes : public Configuration::Configurable {
         bool _switchedStepper = false;
-        bool _motors_disabled = true;  // Start with safe default (disabled)
-                                       // Will be updated by first set_disable() call
+
+        // Requested-disable bit per axis (bit N = axis N), written by both
+        // set_disable() overloads. It records what was last REQUESTED, not
+        // measured driver power. Starts all-disabled (safe default).
+        // A 32-bit atomic so the IRAM_ATTR setters never call a libatomic
+        // helper; read by the OLED on the polling task.
+        std::atomic<uint32_t> _disabledAxes { 0xFFFFFFFFu };
+        static_assert(std::atomic<uint32_t>::is_always_lock_free, "_disabledAxes must be lock-free");
+
+        // Drives one axis's motor drivers without touching _disabledAxes.
+        void set_axis_drivers_disable(int axis, bool disable);
 
     public:
         static constexpr const char* _names = "XYZABC";
@@ -82,8 +94,14 @@ namespace Machine {
 
         std::string motorMaskToNames(MotorMask mask);
 
-        // Motor state query
-        bool motors_are_disabled() const { return _motors_disabled; }
+        // Motor state query: true when every axis that has a real motor was
+        // last requested disabled (globally or per axis via $MD=<axes>).
+        // Axes without a real motor (placeholders) are ignored; a mixed state
+        // reports false. Before Motor::init() fills motorMask this is true.
+        bool motors_are_disabled() const {
+            uint32_t real = motors_to_axes(motorMask) & ((1u << _numberAxis) - 1);
+            return (_disabledAxes.load(std::memory_order_relaxed) & real) == real;
+        }
 
         // Configuration helpers:
         void group(Configuration::HandlerBase& handler) override;

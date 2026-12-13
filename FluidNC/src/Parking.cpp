@@ -119,7 +119,9 @@ void Parking::park(bool restart) {
     if (!restart) {
         // Get current position and store restore location and spindle retract waypoint.
         copyAxes(restore_target, parking_target);
-        retract_waypoint += restore_target[_axis];
+        // (HC-09) Absolute, not +=: after an unpark() in the same suspend the
+        // waypoint already holds restore + pullout, not the bare pullout.
+        retract_waypoint = restore_target[_axis] + _pullout;
         retract_waypoint = MIN(retract_waypoint, _target_mpos);
     }
 

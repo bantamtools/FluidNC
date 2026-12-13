@@ -11,7 +11,7 @@ class Menu : public List {
 
 private:
 
-    ListType *_main_menu, *_files_menu, *_jogging_menu, *_rss_menu, *_settings_menu, *_version_menu, *_run_menu, *_postrun_menu, *_current_menu, *_firmware_menu, *_config_menu, *_confirm_menu, *_homing_choice_menu, *_wifi_info_menu, *_next_file_ordering_menu;
+    ListType *_main_menu, *_files_menu, *_jogging_menu, *_rss_menu, *_settings_menu, *_version_menu, *_run_menu, *_postrun_menu, *_current_menu, *_firmware_menu, *_config_menu, *_confirm_menu, *_homing_choice_menu, *_wifi_info_menu, *_next_file_ordering_menu, *_screensaver_menu;
     sdfiles::SDFileTable _sd_table;
     sdfiles::SDBrowser _sd_browser;
     bool               _sd_browse_active = false;
@@ -28,6 +28,8 @@ private:
     void build();
     void build_settings_menu();
     void build_next_file_ordering_menu();
+    void build_screensaver_menu();
+    void format_screensaver_label(int index, bool chosen, char* out, size_t out_size);
 
 public:
 
@@ -128,6 +130,13 @@ public:
     // the ✓ jump to the just-tapped entry without a full menu rebuild.
     // Index 0..3 maps to Oldest / Newest / A_to_Z / Z_to_A.
     void set_next_file_ordering_index(int index);
+
+    // Returns 0..6 when the current menu is the screensaver submenu and a timeout entry
+    // (not Back) is selected, else -1.
+    int selected_screensaver_index();
+
+    // Persists the timeout for index 0..6 and relabels the submenu entries in place.
+    void set_screensaver_timeout_index(int index);
 
     ListType* firmware_menu() { return _firmware_menu; };
     ListType* config_menu() { return _config_menu; };

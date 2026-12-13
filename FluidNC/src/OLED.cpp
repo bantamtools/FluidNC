@@ -9,6 +9,7 @@
 #include "SDFiles/SDFileTable.h"
 #include "SDFiles/SDBrowser.h"
 #include "OledTextFit.h"
+#include "OledJog.h"
 #include <cmath>       // ceilf, floorf
 #include <cstdio>      // snprintf
 #include <cstring>     // memcpy, memset
@@ -21,6 +22,13 @@
 // Popup content area: rows 16-63, the part clearContentAreaFast wipes.
 static constexpr int kPopupContentY = 16;
 static constexpr int kPopupContentH = 48;
+
+// Frame buffer pushed to the panel while the screensaver is showing.
+static uint8_t s_saver_frame[Screensaver::kFrameBytes];
+
+uint32_t OLED::saver_clock() {
+    return millis();
+}
 
 // Static variables
 static float* saved_axes = NULL;   // Saved dro values for refreshing display
@@ -361,11 +369,22 @@ void OLED::init() {
 Channel* OLED::pollLine(char* line) {
     autoReport();
 
+    // Jog mode belongs to the jog menu. Leave it once another menu is current
+    // (postrun after a host-started job, homing-choice) or a file job runs, so the
+    // knob scrolls that menu again instead of building a jog.
+    if (oled_jog_should_exit(jog_state != JogState::Idle, _menu != nullptr,
+                             _menu != nullptr && _menu->is_jogging_menu(), _file_job_running)) {
+        // Drop retained knob input before publishing Idle: once jog_state reads
+        // Idle, a core-1 menu redraw may consume _enc_diff as a scroll.
+        drop_pending_encoder();
+        set_jog_state(JogState::Idle);
+    }
+
     int16_t enc_diff = config->_encoder->get_difference();
     encoder_update(enc_diff);
 
     // Jog command dispatch via channel pipeline
-    if (jog_state == JogState::Scrolling && jog_target_dirty) {
+    if (jog_state == JogState::Scrolling && jog_target_dirty && !_file_job_running) {
         uint32_t now = millis();
         bool user_quiet = (now - jog_last_tick_ms >= 100);
         bool machine_just_idled = (jog_prev_sys_state == State::Jog
@@ -422,6 +441,14 @@ Channel* OLED::pollLine(char* line) {
 
     // Return pending jog command through channel pipeline if ready
     if (line != nullptr && _jog_cmd_ready) {
+        // The command may have been prepared on an earlier pass (pollLine(nullptr)).
+        // Send it only if jogging is still allowed now; otherwise drop it.
+        if (!oled_jog_may_deliver(jog_state == JogState::Scrolling,
+                                  _menu != nullptr && _menu->is_jogging_menu(), _file_job_running)) {
+            _jog_cmd_ready = false;
+            jog_in_flight  = false;  // nothing was sent, so let the idle resync run
+            return nullptr;
+        }
         strncpy(line, _pending_jog_cmd, Channel::maxLine - 1);
         line[Channel::maxLine - 1] = '\0';
         _jog_cmd_ready = false;
@@ -434,6 +461,7 @@ Channel* OLED::pollLine(char* line) {
 // Updates the menu with encoder values
 void OLED::encoder_update(int16_t enc_diff) {
     if (enc_diff == 0) return;
+    if (saver_swallow_input()) return;
     if ((abs(enc_diff) != 1) || _enc_scroll_lockout || _download_mode || _popup) return;
 
     // During busy screen: ignore encoder input
@@ -445,9 +473,18 @@ void OLED::encoder_update(int16_t enc_diff) {
     // Jog target accumulation — works regardless of sys.state
     if (jog_state == JogState::Scrolling) {
 
-        // Extract axis from menu item
-        char *axis_str = (strrchr(_menu->get_selected()->display_name, ' ') + 1);
-        char axis_char = axis_str[0];
+        // Extract axis from menu item. Only an exact "Jog L" label for a
+        // configured axis counts; anything else (a label with no space would
+        // make strrchr return NULL) is ignored.
+        if (_menu == nullptr || !_menu->is_jogging_menu()) {
+            return;
+        }
+        ListNodeType* selected = _menu->get_selected();
+        const char*   label    = selected ? selected->display_name : nullptr;
+        if (oled_jog_label_axis(label, Machine::Axes::_names, config->_axes->_numberAxis) < 0) {
+            return;
+        }
+        char axis_char = label[4];
 
         // Detect axis change — re-seed target for the new axis
         if (axis_char != jog_active_axis) {
@@ -1550,10 +1587,12 @@ void OLED::refresh_display(bool menu_only) {
     }
 }
 
-void OLED::processDisplayRefresh() {
+void OLED::processDisplayRefresh(bool tick_saver) {
     if (!_oled || !_active) {
         return;
     }
+
+    uint32_t now = millis();
 
     // Auto-clear popups whose cooperative deadline has passed.
     // Replaces popup_msg's prior vTaskDelay-based auto-clear .
@@ -1574,8 +1613,35 @@ void OLED::processDisplayRefresh() {
     // Cast to SSD1306_I2C to access the refresh flag and method
     SSD1306_I2C* ssd1306 = static_cast<SSD1306_I2C*>(_oled);
 
+    if (tick_saver && _saver.due(now)) {
+#ifdef SCREENSAVER_DEV_TIMING
+        Screensaver::Timing timing = Screensaver::dev_timing();
+#else
+        Screensaver::Timing timing = Screensaver::timing_for(Screensaver::configured_timeout());
+#endif
+        Screensaver::Stage prev = _saver.stage();
+        Screensaver::Stage s    = _saver.check(now, sys.state, isBusy(), timing);
+        if (s != prev) {
+            ssd1306->setPanelLevel(s == Screensaver::Stage::Normal    ? SSD1306_I2C::kFullLevel
+                                   : s == Screensaver::Stage::SoftDim ? SSD1306_I2C::kSoftLevel
+                                   : s == Screensaver::Stage::Dim     ? SSD1306_I2C::kDimLevel
+                                                                      : SSD1306_I2C::kSaverLevel);
+            if (s == Screensaver::Stage::Saver) {
+                _glider.start(Screensaver::make_seed(now, ++_saver_session));
+                _glider.render(s_saver_frame);
+                ssd1306->setPushSource(s_saver_frame);
+                ssd1306->_refresh_needed = true;
+            } else if (prev == Screensaver::Stage::Saver) {
+                ssd1306->setPushSource(nullptr);
+                ssd1306->_refresh_needed = true;
+            }
+        } else if (s == Screensaver::Stage::Saver) {
+            ssd1306->markSourcePages(_glider.step_in_frame(s_saver_frame));
+            ssd1306->_refresh_needed = true;
+        }
+    }
+
     // Check timing and perform refresh if needed
-    uint32_t now = millis();
     if (ssd1306->_refresh_needed && now >= _next_refresh_ms) {
         _next_refresh_ms = now + REFRESH_INTERVAL_MS;
         ssd1306->performDisplayUpdate();
@@ -1616,6 +1682,10 @@ void OLED::popup_msg(const std::string& msg, int dly, bool preserve_header, Popu
     if (level == PopupLevel::Critical) {
         dly = 0;
     }
+    // Wake the screensaver: while it shows, the panel is sent the saver frame and a
+    // popup drawn into the UI buffer would stay hidden (a Critical one until the
+    // next button press, which is swallowed as the wake).
+    saver_wake();
     _popup       = true;
     _popup_level = level;
     ++_popup_seq;
@@ -1866,7 +1936,9 @@ void OLED::updateBusyScreen() {
 
     // Push to I2C immediately — do not rely on polling loop
     // timing, which is unreliable for cross-task buffer access.
-    processDisplayRefresh();
+    // The main loop calls this too, so the screensaver check is left to the
+    // polling task's own processDisplayRefresh() call.
+    processDisplayRefresh(false);
 }
 
 void OLED::showBusyDisplay() {

@@ -55,7 +55,7 @@ namespace Machine {
         config_motors();
     }
 
-    void IRAM_ATTR Axes::set_disable(int axis, bool disable) {
+    void IRAM_ATTR Axes::set_axis_drivers_disable(int axis, bool disable) {
         for (int motor = 0; motor < Axis::MAX_MOTORS_PER_AXIS; motor++) {
             auto m = _axis[axis]->_motors[motor];
             if (m) {
@@ -64,11 +64,21 @@ namespace Machine {
         }
     }
 
+    void IRAM_ATTR Axes::set_disable(int axis, bool disable) {
+        set_axis_drivers_disable(axis, disable);
+        if (disable) {
+            _disabledAxes.fetch_or(1u << axis, std::memory_order_relaxed);
+        } else {
+            _disabledAxes.fetch_and(~(1u << axis), std::memory_order_relaxed);
+        }
+    }
+
     void IRAM_ATTR Axes::set_disable(bool disable) {
-        _motors_disabled = disable;  // Update the single source of truth
+        // One store, so readers never see a per-axis intermediate state.
+        _disabledAxes.store(disable ? 0xFFFFFFFFu : 0u, std::memory_order_relaxed);
 
         for (int axis = 0; axis < _numberAxis; axis++) {
-            set_disable(axis, disable);
+            set_axis_drivers_disable(axis, disable);
         }
 
         _sharedStepperDisable.synchronousWrite(disable);

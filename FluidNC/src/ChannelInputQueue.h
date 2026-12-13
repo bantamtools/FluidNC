@@ -63,6 +63,19 @@ public:
         _q->push_back(c);
     }
 
+    // Pops up to n queued bytes into buf, oldest first, and returns how many were copied.
+    // Never writes more than n bytes. Used by the UART/USB timedReadBytes, which hand the
+    // rest of the caller's buffer (buf + count, n - count) to the backend.
+    size_t drainInto(char* buf, size_t n) {
+        size_t count = 0;
+        while (n && size()) {
+            buf[count++] = char(front());
+            pop();
+            --n;
+        }
+        return count;
+    }
+
     // True once the first push has allocated the storage. Diagnostics / tests only.
     bool allocated() const { return bool(_q); }
 

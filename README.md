@@ -1,6 +1,6 @@
-# Bantam Tools FluidNC v2.11.5 - source release
+# Bantam Tools FluidNC v2.12.0 - source release
 
-Corresponding source for Bantam Tools FluidNC firmware v2.11.5, a modified version of
+Corresponding source for Bantam Tools FluidNC firmware v2.12.0, a modified version of
 [FluidNC](https://github.com/bdring/FluidNC), distributed under the GNU General Public
 License v3 (see `LICENSE` and `NOTICE`).
 
@@ -20,11 +20,15 @@ below), or extract the configuration files from the released `littlefs.bin` into
 `build-release.py` requires `FluidNC/data/configs.json`, which is not included in this source
 tree.
 
+Source releases from v2.12.0 on are tagged `bantam-vX.Y.Z`, because this repository also
+carries upstream FluidNC's own `vX.Y.Z` tags. `git-version.py` drops the `bantam-` prefix, so a
+build from the tag reports the same version as the released binary.
+
 Requires [PlatformIO](https://platformio.org/). Clone with submodules:
 
     git clone --recurse-submodules https://github.com/bantamtools/FluidNC
     cd FluidNC
-    git checkout v2.11.5
+    git checkout bantam-v2.12.0
     git submodule update --init --recursive
     pio run -e wifi_s3            # firmware.bin
     pio run -e wifi_s3_usb-otg    # USB-OTG variant (where present in platformio.ini)

@@ -103,15 +103,15 @@ size_t UartChannel::timedReadBytes(char* buffer, size_t length, TickType_t timeo
     // It is likely that _queue will be empty because timedReadBytes() is only
     // used in situations where the UART is not receiving GCode commands
     // and Grbl realtime characters.
-    size_t remlen = length;
-    while (remlen && _queue.size()) {
-        *buffer++ = _queue.front();
-        _queue.pop();
+    // Queued bytes count against the caller's length: XModem reads through a 1-byte
+    // stack local, so only the remainder may go to the backend (HC-01).
+    size_t queued = _queue.drainInto(buffer, length);
+    size_t remlen = length - queued;
+    if (remlen) {
+        int res = _uart->timedReadBytes(buffer + queued, remlen, timeout);
+        // If res < 0, no bytes were read
+        remlen -= (res < 0) ? 0 : res;
     }
-
-    int res = _uart->timedReadBytes(buffer, remlen, timeout);
-    // If res < 0, no bytes were read
-    remlen -= (res < 0) ? 0 : res;
     return length - remlen;
 }
 
