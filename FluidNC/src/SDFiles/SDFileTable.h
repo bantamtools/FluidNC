@@ -97,6 +97,10 @@ public:
 
     // Sorted-order folder listing (uses the current index).
     size_t  childCount(EntryId dir) const;
+    // `dir`'s children as one run of the sorted index: indexAt(first) ..
+    // indexAt(first + count - 1), in sort order (the index is grouped by
+    // parent, ascending). O(log n): a binary search. count 0 when none.
+    void    childRange(EntryId dir, uint16_t& first, uint16_t& count) const;
     EntryId childAt(EntryId dir, size_t i) const;  // kInvalidEntry if out of range
     // True iff `dir` is a valid live directory that transitively contains at least one
     // file of class `cls`. False for a non-directory, an invalid id, or a directory
@@ -139,7 +143,17 @@ public:
     // file-count ceiling. Defaults true (an empty/never-scanned table truncated
     // nothing). Distinct from the per-entry isCompleted() completion API.
     bool scanComplete() const { return _scanComplete; }
-    void setScanComplete(bool complete) { _scanComplete = complete; }
+    void setScanComplete(bool complete) {
+        if (complete != _scanComplete) {
+            ++_revision;
+        }
+        _scanComplete = complete;
+    }
+
+    // Moves on every mutation (entries, index, completion marks, scan flag,
+    // reset, compact). A reader that releases mutex() between steps (the
+    // /sdmenu windows) compares it to see whether the table changed.
+    uint32_t revision() const { return _revision; }
 
     // Sorted-index access (valid after rebuildIndex). indexAt(i) is the i-th
     // EntryId in sorted order; used to walk all live entries in one pass.
@@ -159,11 +173,13 @@ public:
     // _entryOffset. Recursive because render paths re-enter: a write site's trailing
     // refresh_display()/clear_popup() reaches show_menu(), which locks for its own read.
     //
-    // DEADLOCK INVARIANT: never acquire this mutex inside a vTaskSuspend(pollingTask)
-    // window. The suspend is async and can freeze the poller while it holds this lock
-    // (mid-render); a protocol-task path that suspended the poller and then took this
-    // lock would block forever. The existing suspend sites touch only the OLED buffer
-    // and the legacy ListType menu, not the arena — keep it that way.
+    // DEADLOCK INVARIANT: never suspend the poller without holding this mutex. The
+    // suspend is async and can freeze the poller while it holds this lock (mid-render);
+    // a protocol-task path that suspended the poller and then took this lock (directly
+    // or through a redraw) would block forever. Every suspension therefore goes
+    // through with_poller_suspended (Protocol.h, a Pairing::ScopedSuspend) or
+    // stop_polling, both of which take this mutex BEFORE vTaskSuspend(pollingTask);
+    // inside that window the mutex may be re-taken (it is recursive).
     std::recursive_mutex& mutex() const { return _mutex; }
 
 private:
@@ -184,6 +200,7 @@ private:
     uint16_t _indexCount;
     SortMode _sortMode;
     bool     _scanComplete = true;
+    uint32_t _revision     = 0;
 
     // Guards all cross-task arena access; see mutex() above. Mutable so the render
     // path can lock through a const SDFileTable&.

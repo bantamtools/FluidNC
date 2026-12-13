@@ -5,14 +5,21 @@
 #include "WifiConfig.h"     //  WiFiConfig::staTxSuspect()
 #include <esp_heap_caps.h>  //  heap attribution at the WS-drop instant
 #include <new>              // ( Stage 1) std::nothrow for channel allocation
+#include <memory>           // (finding 9) the channel is owned until its open commits
 #include "../GCode.h"       //  reemit_pause_instruction()
 
 #ifdef ENABLE_WIFI
 #    include "WebServer.h"
+#    include "ApiV2.h"  // ApiV2::refreshPairingTxt
 #    include <WebSocketsServer.h>
 #    include <WiFi.h>
 
 #    include "../Serial.h"  // is_realtime_command, g_net_tx_dirty/g_net_tx_dropped
+#    include "../Pairing/PairingService.h"
+#    include "../Pairing/WsRules.h"
+#    include "../Pairing/RevokeRules.h"
+
+#    include <vector>
 
 // ( r4) [HB] attribution: set while parked in a network socket send (1=ws).
 // Defined in Protocol.cpp; declared here to avoid pulling in all of Protocol.h.
@@ -23,8 +30,32 @@ namespace WebUI {
 
     WSChannel::WSChannel(WebSocketsServer* server, uint8_t clientNum) : Channel("websocket"), _server(server), _clientNum(clientNum) {}
 
+    // Pairing (spec 4.7): a socket opened in open mode (no bound client) stops
+    // running input the moment the machine enforces, not when the wifi task
+    // next runs dropUnauthorized. Its pending realtime byte is dropped too, so
+    // no realtime command from an unbound socket runs while enforcing.
+    // _clientId is set once before registration, so the poller may read it.
+    bool WSChannel::inputStopped() const {
+        return !Pairing::RevokeRules::inputMayRun(Pairing::service().enforcing(), _clientId);
+    }
+
+    // Complete lines already pushed onto _queue in open mode are dropped
+    // rather than run.
+    Channel* WSChannel::pollLine(char* line) {
+        if (inputStopped()) {
+            _rtchar.store(-1, std::memory_order_release);
+            flushRx();
+            return nullptr;
+        }
+        return Channel::pollLine(line);
+    }
+
     int WSChannel::read() {
         if (_dead) {
+            return -1;
+        }
+        if (inputStopped()) {
+            _rtchar.store(-1, std::memory_order_release);
             return -1;
         }
         // ( Stage-0/B4) atomic read-and-clear. Once pushRT runs on the wifi_task
@@ -273,26 +304,108 @@ namespace WebUI {
     std::list<WSChannel*>         WSChannels::_webWsChannels;
 
     WSChannel* WSChannels::_lastWSChannel = nullptr;
+    std::atomic<bool> WSChannels::_authChanged { false };
 
-    WSChannel* WSChannels::getWSChannel(int pageid) {
-        WSChannel* wsChannel = nullptr;
-        if (pageid != -1) {
-            try {
-                wsChannel = _wsChannels.at(pageid);
-            } catch (std::out_of_range& oor) {}
-        } else {
-            // If there is no PAGEID URL argument, it is an old version of WebUI
-            // that does not supply PAGEID in all cases.  In that case, we use
-            // the most recently used websocket if it is still in the list.
-            for (auto it = _wsChannels.begin(); it != _wsChannels.end(); ++it) {
-                if (it->second == _lastWSChannel) {
-                    wsChannel = _lastWSChannel;
-                    break;
-                }
+    void WSChannels::noteAuthChange() { _authChanged.store(true, std::memory_order_release); }
+
+    void WSChannels::serviceAuthChange() {
+        // The listener raises the flag after the transaction committed (mode
+        // mirror and store already updated), so the reads below see the new
+        // state. A change that lands while this runs raises it again and the
+        // next poll sweeps again.
+        if (_authChanged.exchange(false, std::memory_order_acq_rel)) {
+            dropUnauthorized();
+            ApiV2::refreshPairingTxt();  // mDNS mode/kid follow the change without a restart
+        }
+    }
+
+    void WSChannels::dropUnauthorized() {
+        Pairing::Service& svc = Pairing::service();
+
+        // The PAGEID-less fallback is withheld while the sweep runs, before
+        // its first allocation: should the sweep throw (bad_alloc; wifi_task
+        // retries it on its next pass), a socket it meant to close must not
+        // take PAGEID-less commands meanwhile. The candidate is held as a
+        // pointer and only compared, never dereferenced.
+        const WSChannel* candidate = _lastWSChannel;
+        _lastWSChannel             = channelOf(
+            Pairing::RevokeRules::fallbackAfterChange(svc.enforcing(), false, lastWSChannelNum(), {}));
+
+        std::vector<Pairing::RevokeRules::Socket> sockets;
+        sockets.reserve(_wsChannels.size());
+        for (auto& p : _wsChannels) {
+            sockets.push_back({ p.first, p.second->clientId() });
+        }
+        const std::vector<uint8_t> close = Pairing::RevokeRules::socketsToClose(
+            svc.enforcing(), sockets, [&svc](const std::string& id) { return svc.hasClient(id); });
+
+        // The decision was made on a snapshot of the client numbers; the map
+        // is looked up afresh for each, never iterated while it changes.
+        // disconnect() is the path a refused open takes: the library's
+        // clientDisconnect runs synchronously and delivers DISCONNECTED
+        // re-entrantly, where removeChannel(num) unregisters the channel and
+        // kills it (its queued input goes with it). Should the library not
+        // deliver it (the client was already not connected), the channel is
+        // removed here so it stops receiving broadcasts either way.
+        for (uint8_t num : close) {
+            auto it = _wsChannels.find(num);
+            if (it == _wsChannels.end()) {
+                continue;
+            }
+            WSChannel*        ch  = it->second;
+            WebSocketsServer* srv = ch->server();
+            log_info("WebSocket " << num << " closed: " << (ch->clientId().empty() ? "not signed" : "device no longer paired"));
+            srv->disconnect(num);
+            if (isLive(num, ch)) {
+                removeChannel(num);
             }
         }
-        _lastWSChannel = wsChannel;
-        return wsChannel;
+
+        // The open-mode PAGEID-less fallback, given the sockets that are
+        // left: an already-connected Studio keeps the socket it uses
+        // (finding 3: clearing it stranded every later PAGEID-less command).
+        // A fallback that closed is not replaced, and while enforcing there
+        // is none.
+        std::optional<uint8_t>                    current;
+        std::vector<Pairing::RevokeRules::Socket> surviving;
+        surviving.reserve(_wsChannels.size());
+        for (auto& p : _wsChannels) {
+            if (p.second == candidate) {
+                current = p.first;
+            }
+            surviving.push_back({ p.first, p.second->clientId() });
+        }
+        _lastWSChannel = channelOf(Pairing::RevokeRules::fallbackAfterChange(svc.enforcing(), true, current, surviving));
+    }
+
+    std::optional<uint8_t> WSChannels::lastWSChannelNum() {
+        for (auto& p : _wsChannels) {
+            if (p.second == _lastWSChannel) {
+                return p.first;
+            }
+        }
+        return std::nullopt;
+    }
+
+    WSChannel* WSChannels::channelOf(std::optional<uint8_t> num) {
+        auto it = num ? _wsChannels.find(*num) : _wsChannels.end();
+        return it != _wsChannels.end() ? it->second : nullptr;
+    }
+
+    WSChannel* WSChannels::getWSChannel(int pageid, const std::string& requestClientId) {
+        // RevokeRules::routeCommand decides. While enforcing: an explicit
+        // PAGEID only (no fallback to the last socket), in range, on a socket
+        // opened by the client that signed this request. In open mode: the
+        // PAGEID's socket, or with no PAGEID (an old WebUI or Studio) the most
+        // recently used socket while it is still registered. The fallback is
+        // held as a pointer, so a slot reused by a new client never inherits it.
+        Pairing::RevokeRules::Route r = Pairing::RevokeRules::routeCommand(
+            Pairing::service().enforcing(), pageid, requestClientId, lastWSChannelNum(), [](uint8_t num) -> const std::string* {
+                auto it = _wsChannels.find(num);
+                return it == _wsChannels.end() ? nullptr : &it->second->clientId();
+            });
+        _lastWSChannel = channelOf(r.fallback);
+        return channelOf(r.socket);
     }
 
     // (HC-24) True if client `num` is still registered to `channel`. Compares pointers
@@ -303,18 +416,31 @@ namespace WebUI {
         return it != _wsChannels.end() && it->second == channel;
     }
 
+    // find(), not at(): an empty slot (a refused open's DISCONNECTED, or the
+    // retire at the start of every open) returns without building an
+    // out_of_range, so this path never allocates.
     void WSChannels::removeChannel(uint8_t num) {
-        try {
-            WSChannel* wsChannel = _wsChannels.at(num);
-            wsChannel->markDead();  // ( Stage 1) an in-flight drain skips the socket op
-            _webWsChannels.remove(wsChannel);
-            allChannels.kill(wsChannel);
-            _wsChannels.erase(num);
-        } catch (std::out_of_range& oor) {}
+        auto it = _wsChannels.find(num);
+        if (it == _wsChannels.end()) {
+            return;
+        }
+        WSChannel* wsChannel = it->second;
+        if (_lastWSChannel == wsChannel) {
+            _lastWSChannel = nullptr;  // no freed address left to match a later channel
+        }
+        wsChannel->markDead();  // ( Stage 1) an in-flight drain skips the socket op
+        _webWsChannels.remove(wsChannel);
+        allChannels.kill(wsChannel);
+        _wsChannels.erase(it);
     }
 
+    // Both overloads clear the PAGEID-less fallback only when it is the
+    // channel being removed: a failed setup's teardown (sendTXT) must not
+    // strand another live connection's fallback (Codex r1).
     void WSChannels::removeChannel(WSChannel* channel) {
-        _lastWSChannel = nullptr;
+        if (_lastWSChannel == channel) {
+            _lastWSChannel = nullptr;
+        }
         channel->markDead();  // ( Stage 1) an in-flight drain skips the socket op
         _webWsChannels.remove(channel);
         allChannels.kill(channel);
@@ -341,10 +467,10 @@ namespace WebUI {
         }
     }
 
-    bool WSChannels::runGCode(int pageid, std::string cmd) {
+    bool WSChannels::runGCode(int pageid, std::string cmd, const std::string& requestClientId) {
         bool has_error = false;
 
-        WSChannel* wsChannel = getWSChannel(pageid);
+        WSChannel* wsChannel = getWSChannel(pageid, requestClientId);
         if (wsChannel) {
             // It is very tempting to let wsChannel->push() handle the realtime
             // character sequences so we don't have to do it here.  That does not work
@@ -371,8 +497,8 @@ namespace WebUI {
         return has_error;
     }
 
-    bool WSChannels::sendError(int pageid, std::string err) {
-        WSChannel* wsChannel = getWSChannel(pageid);
+    bool WSChannels::sendError(int pageid, std::string err, const std::string& requestClientId) {
+        WSChannel* wsChannel = getWSChannel(pageid, requestClientId);
         if (wsChannel) {
             return !wsChannel->sendTXT(err);
         }
@@ -393,6 +519,33 @@ namespace WebUI {
         }
     }
 
+    namespace {
+        // While enforcing, a refused open or frame is dropped silently; this
+        // logs at most one line per interval with the count since the last one.
+        void logRefusal(const char* what, uint32_t& count, uint32_t& lastMs) {
+            ++count;
+            uint32_t now = millis();
+            if (lastMs == 0 || now - lastMs >= 5000) {
+                log_info("WebSocket " << what << " refused while enforcing (" << count << ")");
+                count  = 0;
+                lastMs = now ? now : 1;
+            }
+        }
+        uint32_t s_openRefused = 0, s_openRefusedMs = 0;
+        uint32_t s_frameRefused = 0, s_frameRefusedMs = 0;
+
+        // The signed open (Global Constraints): parse /?bts1=<id>.<ctr>.<mac>,
+        // verify the MAC over the five-line open message, then consume the
+        // counter shared with HTTP. The MAC callback is pure HMAC.
+        Pairing::WsRules::OpenOutcome verifyOpen(const std::string& uri) {
+            Pairing::Service& svc = Pairing::service();
+            return Pairing::WsRules::decideOpen(
+                uri, svc.kid(), svc.bootIdHex(), [&svc](const std::string& id, uint64_t ctr, const Pairing::HttpRules::MacFn& mac, uint64_t* last) {
+                    return svc.authenticate(id, ctr, mac, last);
+                });
+        }
+    }  // namespace
+
     void WSChannels::handleEvent(WebSocketsServer* server, uint8_t num, uint8_t type, uint8_t* payload, size_t length) {
         switch (type) {
             case WStype_DISCONNECTED:
@@ -400,28 +553,103 @@ namespace WebUI {
                 WSChannels::removeChannel(num);
                 break;
             case WStype_CONNECTED: {
-                // ( Stage 1, M-5) nothrow: the channel embeds a 512 B TX
-                // ring, so `new` needs a larger contiguous block. At the  heap
-                // floor that can fail; degrade to "no channel" (log + skip) rather
-                // than let bad_alloc escape this callback and abort/reboot.
-                WSChannel* wsChannel = new (std::nothrow) WSChannel(server, num);
+                // While enforcing, the open must carry a valid signature, checked
+                // before anything is allocated, registered or sent. A refused
+                // client is disconnected here: disconnect() runs the library's
+                // clientDisconnect synchronously (status NOT_CONNECTED, socket
+                // dropped, DISCONNECTED delivered re-entrantly, where
+                // removeChannel(num) finds no slot). The slot stays empty, so
+                // even a frame delivered afterwards finds no channel below.
+                //
+                // Low memory (finding 9): the URI's length is checked before it
+                // is copied, and everything the open needs (the URI, the bound
+                // client id, the channel) is allocated before anything is
+                // registered. A unique_ptr owns the channel until commitOpen has
+                // put it in the socket map and registered it; a throw before then
+                // undoes the steps already done and frees the channel, so a
+                // failed open leaves no partial registration. It then takes the
+                // "no channel" path below.
+                //
+                // A channel still in this slot missed its DISCONNECTED (the
+                // library reuses a slot only once its client is gone). It is
+                // retired first, before anything is allocated, so even an open
+                // that fails cannot leave this slot's frames and PAGEID-less
+                // requests resolving to the old channel. An empty slot takes
+                // removeChannel's allocation-free path.
+                removeChannel(num);
+                bool enforcing = Pairing::service().enforcing();
+                bool fits      = Pairing::WsRules::openUriFits(length);
+                if (enforcing && !fits) {
+                    logRefusal("open", s_openRefused, s_openRefusedMs);  // too long to be a signed open
+                    server->disconnect(num);
+                    break;
+                }
+                WSChannel*  wsChannel = nullptr;
+                bool        sendIds   = false;
+                std::string uri;            // empty strings: no allocation
+                std::string boundClientId;  // kept for the log after publication
+                try {
+                    if (fits) {
+                        uri.assign((char*)payload, length);
+                    }
+                    if (enforcing) {
+                        Pairing::WsRules::OpenOutcome o = verifyOpen(uri);
+                        if (!o.allow) {
+                            logRefusal("open", s_openRefused, s_openRefusedMs);
+                            server->disconnect(num);
+                            break;
+                        }
+                        boundClientId = std::move(o.clientId);
+                        sendIds       = true;  // Studio relies on CURRENT_ID/ACTIVE_ID
+                    } else {
+                        // Unsigned in open mode; a signed-shape open (Studio
+                        // opens the same way in either mode) gets the ID lines
+                        // like "/", its signature not checked. A URI too long
+                        // to copy is neither.
+                        sendIds = Pairing::WsRules::openModeSendsIds(uri);
+                    }
+                    // ( Stage 1, M-5) nothrow: the channel embeds a 512 B TX
+                    // ring, so `new` needs a larger contiguous block. At the 
+                    // heap floor that can fail; degrade to "no channel" (below)
+                    // rather than let bad_alloc escape this callback.
+                    std::unique_ptr<WSChannel> owned(new (std::nothrow) WSChannel(server, num));
+                    if (owned) {
+                        owned->setClientId(boundClientId);
+                        WSChannel* ch = owned.get();
+                        Pairing::WsRules::commitOpen([ch, num] { _wsChannels[num] = ch; },
+                                                     [ch, sendIds] {
+                                                         if (sendIds) {
+                                                             _webWsChannels.push_front(ch);
+                                                         }
+                                                     },
+                                                     [ch] { allChannels.registration(ch); },
+                                                     [ch] { _webWsChannels.remove(ch); },
+                                                     [num] { _wsChannels.erase(num); });
+                        wsChannel = owned.release();
+                    }
+                } catch (const std::bad_alloc&) {}  // nothing registered; the channel, if any, was freed
                 if (!wsChannel) {
+                    if (enforcing) {
+                        // The open's counter is spent and no channel can take
+                        // this client's frames: close it so it reopens.
+                        server->disconnect(num);
+                    }
                     log_error("Creating WebSocket channel failed");
-                } else {
-                    std::string uri((char*)payload, length);
+                    break;
+                }
 
+                try {
+                    // remoteIP() can deliver DISCONNECTED synchronously, so it
+                    // runs only now that the channel is published: a peer that
+                    // drops here removes it the normal way (removeChannel(num)).
                     IPAddress ip = server->remoteIP(num);
-                    log_debug("WebSocket " << num << " from " << ip << " uri " << uri);
-
-                    _lastWSChannel = wsChannel;
-                    allChannels.registration(wsChannel);
-                    _wsChannels[num] = wsChannel;
-
-                    if (uri == "/") {
+                    // Never the bts1 token: the path before '?' only, in both modes.
+                    log_debug("WebSocket " << num << " from " << ip << " path " << Pairing::WsRules::loggablePath(uri)
+                                           << (enforcing ? " client " : "") << boundClientId);
+                    if (sendIds && isLive(num, wsChannel)) {
                         std::string s("CURRENT_ID:");
                         s += std::to_string(num);
                         // send message to client
-                        _webWsChannels.push_front(wsChannel);
                         wsChannel->sendTXT(s);
                         // (HC-24) The send above can fire DISCONNECTED and free the
                         // channel. Use the local num (== id()) and skip only the second
@@ -440,13 +668,50 @@ namespace WebUI {
                     // and instead answers the `?`/`$I` probe (Serial.cpp /
                     // ProcessSettings.cpp).
                     reemit_pause_instruction();
+                    // The PAGEID-less fallback moves to the new channel only
+                    // once its setup is done and it is still live, so a late
+                    // failure (closed below) or a peer that dropped during setup
+                    // leaves the previous fallback in place.
+                    if (isLive(num, wsChannel)) {
+                        _lastWSChannel = wsChannel;
+                    }
+                } catch (const std::bad_alloc&) {
+                    // Registered, but its ID lines or the pause re-emit were not
+                    // sent: close it the way the pairing sweep does, so the
+                    // client reopens rather than sit on a half-set-up socket.
+                    // `wsChannel` is only compared, never dereferenced.
+                    if (isLive(num, wsChannel)) {
+                        server->disconnect(num);
+                        if (isLive(num, wsChannel)) {
+                            removeChannel(num);
+                        }
+                    }
                 }
             } break;
             case WStype_TEXT:
             case WStype_BIN:
-                try {
-                    _wsChannels.at(num)->push(payload, length);
-                } catch (std::out_of_range& oor) {}
+                // While enforcing a socket may send only '?' and one complete
+                // $Report/Interval line (WsRules::acceptFrame); anything else is
+                // dropped before it reaches the channel's queue. Because every
+                // accepted frame is a whole line (or the single realtime '?'),
+                // lines a signed HTTP request routes onto this channel can never
+                // merge with a partial line from the socket.
+                //
+                // A socket with no bound client was opened in open mode; its
+                // channel may hold a partial line staged then, so while
+                // enforcing it gets no frame at all (acceptFrameFrom).
+                {
+                    auto it = _wsChannels.find(num);
+                    if (it == _wsChannels.end()) {
+                        break;  // no channel: a refused open, or allocation failed
+                    }
+                    if (Pairing::service().enforcing() &&
+                        !Pairing::WsRules::acceptFrameFrom(it->second->clientId(), type == WStype_BIN, payload, length)) {
+                        logRefusal("frame", s_frameRefused, s_frameRefusedMs);
+                        break;
+                    }
+                    it->second->push(payload, length);
+                }
                 break;
             default:
                 break;

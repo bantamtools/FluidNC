@@ -12,8 +12,10 @@
 #include "HashFS.h"
 #include "Machine/MachineConfig.h"
 
-int FluidPath::_refcnt = 0;
+std::atomic<int> FluidPath::_refcnt { 0 };
 
+// canonicalPath() is reentrant: FluidPaths are built on the HTTP, protocol
+// and polling tasks at once.
 FluidPath::FluidPath(const char* name, const char* fs, std::error_code* ecptr) : std::filesystem::path(canonicalPath(name, fs)) {
     auto mount = *(++begin());  // Use the path iterator to get the first component
     _isSD      = mount == "sd";
@@ -24,6 +26,7 @@ FluidPath::FluidPath(const char* name, const char* fs, std::error_code* ecptr) :
             if (ec) {
                 if (ecptr) {
                     *ecptr = ec;
+                    _isSD  = false;  // no reference was taken, so the destructor must release none
                     return;
                 }
                 throw stdfs::filesystem_error { "SD card is inaccessible", ec };
@@ -70,7 +73,14 @@ FluidPath& FluidPath::operator=(FluidPath&& o) {
 
 FluidPath::~FluidPath() {
     // log_debug("~ refcnt " << _isSD << " " << _refcnt);
-    if (_isSD && (_refcnt && --_refcnt == 0)) {
+    if (!_isSD) {
+        return;
+    }
+    // Decrement only a positive count, in one step, so two tasks dropping
+    // the last references together cannot drive it below zero (T14 review).
+    int n = _refcnt.load();
+    while (n > 0 && !_refcnt.compare_exchange_weak(n, n - 1)) {}
+    if (n == 1 && config && config->_oled) {
         config->_oled->_menu->print_current_menu();
     }
 }

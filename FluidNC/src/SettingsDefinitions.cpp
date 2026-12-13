@@ -15,6 +15,7 @@ IntSetting* sd_fallback_cs;
 EnumSetting* message_level;
 
 EnumSetting* completion_marking;
+EnumSetting* api_v2_enable;
 
 EnumSetting* next_file_ordering;
 
@@ -49,12 +50,7 @@ static void       build_screensaver_timeout_options() {
 }
 
 void make_coordinate(CoordIndex index, const char* name) {
-    float coord_data[MAX_N_AXIS] = { 0.0 };
-    auto  coord                  = new Coordinates(name);
-    coords[index]                = coord;
-    if (!coord->load()) {
-        coords[index]->setDefault();
-    }
+    coords[index] = new Coordinates(name);
 }
 
 void make_settings() {
@@ -72,6 +68,7 @@ void make_settings() {
     make_coordinate(CoordIndex::G30, "G30");
     make_coordinate(CoordIndex::G92, "G92");
     make_coordinate(CoordIndex::TLO, "TLO");
+    coords_load_at_boot(coords, CoordIndex::End);
 
     message_level = new EnumSetting("Which Messages", EXTENDED, WG, NULL, "Message/Level", MsgLevelInfo, &messageLevels, NULL);
 
@@ -81,6 +78,15 @@ void make_settings() {
         "Mark completed files on SD with checkmark prefix",
         EXTENDED, WG, NULL, "Bantam/CompletionMarking",
         1 /* default ON */, &onoffOptions, NULL);
+
+    // d3 4.11 (ledger M7): device-side lever for the Serama v2a protocol.
+    // Default OFF : /api/v2 job control has no authentication, so with it
+    // ON anyone on the LAN can upload a file and start, pause and cancel jobs.
+    // OFF makes every /api/v2 mutation 403 api_disabled; reads still work.
+    // Turned on at the machine (Settings menu, "Turn App Control ON") or over
+    // USB: $Bantam/ApiV2Enable=ON. Local-only: a network channel cannot change it.
+    api_v2_enable = new EnumSetting("Enable /api/v2 mutations", EXTENDED, WG, NULL, "Bantam/ApiV2Enable", 0 /* default OFF */, &onoffOptions, NULL);
+    api_v2_enable->setLocalOnly();
 
     // : persist the user's preferred ordering for Plot Next.
     // Default Oldest (0). The actual sort logic is the future Plot

@@ -96,6 +96,20 @@ IntSetting::IntSetting(const char*   description,
     _storedValue = std::numeric_limits<int32_t>::min();
 }
 
+// HC-29 : an erased key loads as the default, so after an erase the cache of
+// what is stored must say "default". Left at the old value A, a later write of A
+// compared equal to the cache, was skipped, and A was lost at the next restart.
+// A failed erase leaves the cache alone and is logged.
+template <typename T, typename D>
+static void eraseAndCacheDefault(nvs_handle handle, const char* keyName, T& storedValue, const D& defaultValue) {
+    esp_err_t e = nvs_erase_key(handle, keyName);
+    if (e == ESP_OK || e == ESP_ERR_NVS_NOT_FOUND) {
+        storedValue = defaultValue;
+    } else {
+        log_error("NVS erase " << keyName << " failed " << int(e));
+    }
+}
+
 void IntSetting::load() {
     esp_err_t err = nvs_get_i32(_handle, _keyName, &_storedValue);
     if (err) {
@@ -112,11 +126,11 @@ void IntSetting::load() {
 
 void IntSetting::setDefault() {
     if (_currentIsNvm) {
-        nvs_erase_key(_handle, _keyName);
+        eraseAndCacheDefault(_handle, _keyName, _storedValue, _defaultValue);
     } else {
         _currentValue = _defaultValue;
         if (_storedValue != _currentValue) {
-            nvs_erase_key(_handle, _keyName);
+            eraseAndCacheDefault(_handle, _keyName, _storedValue, _defaultValue);
         }
     }
 }
@@ -143,7 +157,7 @@ Error IntSetting::setStringValue(char* s) {
 
     if (_storedValue != convertedValue) {
         if (convertedValue == _defaultValue) {
-            nvs_erase_key(_handle, _keyName);
+            eraseAndCacheDefault(_handle, _keyName, _storedValue, _defaultValue);
         } else {
             if (nvs_set_i32(_handle, _keyName, convertedValue)) {
                 return Error::NvsSetFailed;
@@ -228,7 +242,7 @@ void StringSetting::load() {
 void StringSetting::setDefault() {
     _currentValue = _defaultValue;
     if (_storedValue != _currentValue) {
-        nvs_erase_key(_handle, _keyName);
+        eraseAndCacheDefault(_handle, _keyName, _storedValue, _defaultValue);
     }
 }
 
@@ -244,8 +258,7 @@ Error StringSetting::setStringValue(char* s) {
     _currentValue = s;
     if (_storedValue != _currentValue) {
         if (_currentValue == _defaultValue) {
-            nvs_erase_key(_handle, _keyName);
-            _storedValue = _defaultValue;
+            eraseAndCacheDefault(_handle, _keyName, _storedValue, _defaultValue);
         } else {
             if (nvs_set_str(_handle, _keyName, _currentValue.c_str())) {
                 return Error::NvsSetFailed;
@@ -321,7 +334,7 @@ void EnumSetting::load() {
 void EnumSetting::setDefault() {
     _currentValue = _defaultValue;
     if (_storedValue != _currentValue) {
-        nvs_erase_key(_handle, _keyName);
+        eraseAndCacheDefault(_handle, _keyName, _storedValue, _defaultValue);
     }
 }
 
@@ -363,7 +376,7 @@ Error EnumSetting::setStringValue(char* s) {
     _currentValue = it->second;
     if (_storedValue != _currentValue) {
         if (_currentValue == _defaultValue) {
-            nvs_erase_key(_handle, _keyName);
+            eraseAndCacheDefault(_handle, _keyName, _storedValue, _defaultValue);
         } else {
             if (nvs_set_i8(_handle, _keyName, _currentValue)) {
                 return Error::NvsSetFailed;
@@ -422,36 +435,14 @@ Error UserCommand::action(char* value, WebUI::AuthenticationLevel auth_level, Ch
 };
 Coordinates* coords[CoordIndex::End];
 
-bool Coordinates::load() {
-    size_t len;
-    switch (nvs_get_blob(Setting::_handle, _name, _currentValue, &len)) {
-        case ESP_OK:
-            return true;
-        case ESP_ERR_NVS_INVALID_LENGTH:
-            // This could happen if the stored value is longer than the buffer.
-            // That is highly unlikely since we always store MAX_N_AXIS coordinates.
-            // It would indicate that we have decreased MAX_N_AXIS since the
-            // value was stored.  We don't flag it as an error, but rather
-            // accept the initial coordinates and ignore the residue.
-            // We could issue a warning message if we were so inclined.
-            return true;
-        case ESP_ERR_NVS_INVALID_NAME:
-        case ESP_ERR_NVS_INVALID_HANDLE:
-        default:
-            return false;
-    }
-};
+// Coordinates::load and ::set live in CoordinatesPersist.cpp (host-tested in
+// env:pausesim); these are their device NVS seams.
+esp_err_t coords_read_blob(const char* name, void* out, size_t* len) {
+    return nvs_get_blob(Setting::_handle, name, out, len);
+}
 
-void Coordinates::set(float value[MAX_N_AXIS]) {
-    // Skip write if values haven't changed (flash wear reduction)
-    if (memcmp(&_currentValue, value, sizeof(_currentValue)) == 0) {
-        return;
-    }
-    memcpy(&_currentValue, value, sizeof(_currentValue));
-    if (FORCE_BUFFER_SYNC_DURING_NVS_WRITE) {
-        protocol_buffer_synchronize();
-    }
-    nvs_set_blob(Setting::_handle, _name, _currentValue, sizeof(_currentValue));
+esp_err_t coords_persist_blob(const char* name, const float* value, size_t n) {
+    return nvs_set_blob(Setting::_handle, name, value, n * sizeof(float));
 }
 
 IPaddrSetting::IPaddrSetting(const char*   description,
@@ -485,7 +476,9 @@ IPaddrSetting::IPaddrSetting(const char*   description,
 void IPaddrSetting::load() {
     esp_err_t err = nvs_get_i32(_handle, _keyName, (int32_t*)&_storedValue);
     if (err) {
-        _storedValue  = 0x000000ff;  // Unreasonable value for any IP thing
+        // HC-29: an absent key is cached as the default. The old sentinel 0x000000ff
+        // is the valid netmask 255.0.0.0, which then compared equal and was never stored.
+        _storedValue  = _defaultValue;
         _currentValue = _defaultValue;
     } else {
         _currentValue = _storedValue;
@@ -495,7 +488,7 @@ void IPaddrSetting::load() {
 void IPaddrSetting::setDefault() {
     _currentValue = _defaultValue;
     if (_storedValue != _currentValue) {
-        nvs_erase_key(_handle, _keyName);
+        eraseAndCacheDefault(_handle, _keyName, _storedValue, _defaultValue);
     }
 }
 
@@ -512,7 +505,7 @@ Error IPaddrSetting::setStringValue(char* s) {
     _currentValue = ipaddr;
     if (_storedValue != _currentValue) {
         if (_currentValue == _defaultValue) {
-            nvs_erase_key(_handle, _keyName);
+            eraseAndCacheDefault(_handle, _keyName, _storedValue, _defaultValue);
         } else {
             if (nvs_set_i32(_handle, _keyName, (int32_t)_currentValue)) {
                 return Error::NvsSetFailed;

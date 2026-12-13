@@ -268,16 +268,18 @@ void AllChannels::kill(Channel* channel) {
     // queue it again.  Preventing duplicate entries is what keeps the
     // drain at the top of pollLine() from running `delete` twice on the
     // same pointer, which would corrupt the heap on the second pass.
-    if (!channel || !channel->setKilled()) {
-        return;
-    }
-    xQueueSend(_killQueue, &channel, 0);
+    // (Task 22b) KillList::kill does the setKilled() latch, then a lock-free
+    // push that cannot fail, so a latched kill is never lost (the old 16-deep
+    // queue dropped it when full). No lock: safe with _mutex held (InputFile's
+    // EOF/read-error kill runs inside pollLine's channel loop).
+    _killList.kill(channel);
 }
 
 void AllChannels::registration(Channel* channel) {
-    _mutex.lock();
+    // (Task 22b) lock_guard: a push_back that throws (bad_alloc) must not leave
+    // _mutex locked, or the poller blocks on it for good.
+    std::lock_guard<std::mutex> lock(_mutex);
     _channelq.push_back(channel);
-    _mutex.unlock();
 }
 void AllChannels::deregistration(Channel* channel) {
     _mutex.lock();
@@ -408,28 +410,23 @@ bool AllChannels::drainTxRings() {
     return moreLeft && committedAny;
 }
 Channel* AllChannels::pollLine(char* line) {
-    Channel*              deadChannel;
-    std::vector<Channel*> deferred;
-    while (xQueueReceive(_killQueue, &deadChannel, 0)) {
-        // Deregister first so no NEW broadcast snapshot can include it. Then
-        // free it only once no holder still references the raw pointer:
-        //   - no broadcast snapshot is in flight (_broadcastDepth), and
-        //   - no queued output message still points at it (pendingOut).
-        // A snapshot or a queued message captured before this deregistration
-        // may still dereference the channel, so otherwise defer to a later
-        // poll. Collect deferrals and re-queue after the loop so we do not
-        // re-dequeue them immediately.
+    // Deregister first so no NEW broadcast snapshot can include it. Then
+    // free it only once no holder still references the raw pointer:
+    //   - no broadcast snapshot is in flight (_broadcastDepth), and
+    //   - no queued output message still points at it (pendingOut).
+    // A snapshot or a queued message captured before this deregistration
+    // may still dereference the channel, so otherwise defer to a later
+    // poll. (Task 22b) A deferred channel goes back on the list after this
+    // pass, so it is neither re-dequeued now nor ever dropped.
+    _killList.drain([this](Channel* deadChannel) {
         deregistration(deadChannel);
         if (_broadcastDepth.load(std::memory_order_acquire) == 0 && deadChannel->pendingOut() == 0 &&
             deadChannel != activeChannel.load()) {  // ( SF-3) not the channel core-1 is dispatching
             delete deadChannel;
-        } else {
-            deferred.push_back(deadChannel);
+            return true;
         }
-    }
-    for (auto ch : deferred) {
-        xQueueSend(_killQueue, &ch, 0);
-    }
+        return false;
+    });
 
     // To avoid starving other channels when one has a lot
     // of traffic, we poll the other channels before the last
@@ -500,7 +497,7 @@ Channel* pollChannels(char* line) {
     Channel* retval = allChannels.pollLine(line);
 
     WebUI::COMMANDS::handle();      // Handles ESP restart (non-blocking latch)
-    // ( Stage 2) wifi_config.handle() (WS/HTTP/telnet/OTA/rss + reconnect) MOVED
+    // ( Stage 2) wifi_config.handle() (WS/HTTP/telnet/rss + reconnect) MOVED
     // off the poller onto the dedicated wifi_task — its blocking socket ops can no
     // longer freeze input/OLED. The poller now does ZERO blocking socket I/O.
 

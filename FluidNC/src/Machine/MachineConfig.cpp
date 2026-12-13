@@ -21,6 +21,7 @@ extern const char* const roosterRecoveryYAML;
 
 #include "../SettingsDefinitions.h"  // config_filename
 #include "../FileStream.h"
+#include "../RecoveryConfigWrite.h"
 #include "../../include/Driver/localfs.h"  // localfsName
 
 #include "../Configuration/Parser.h"
@@ -73,88 +74,51 @@ void copyRecoveryConfigAndRestart() {
         return;
     }
     
-    // Write recovery config to filesystem with verification
+    // Write recovery config to filesystem with verification. One pass, no
+    // retry, and never a format: a failure leaves the local filesystem as it
+    // is .
     log_info("Writing recovery config to " << cfg_out_path);
-    bool reformatted = false;  // Track if we've already tried reformatting
-    
-retry_write:
-    // Step 1: Delete existing config (ignore errors)
-    remove(cfg_out_path.c_str());
-    
-    // Step 2: Verify file is gone
-    FILE* checkFile = fopen(cfg_out_path.c_str(), "r");
-    if (checkFile) {
-        fclose(checkFile);
-        log_error("Failed to delete existing config");
-        
-        if (!reformatted) {
-            log_info("Reformatting filesystem...");
-            if (localfs_format(localfsName) == 0) {
-                log_info("Filesystem reformatted successfully");
-                reformatted = true;
-                goto retry_write;  // Try entire sequence again
-            } else {
-                log_error("Failed to format filesystem");
+    RecoveryFsOps ops {
+        nullptr,
+        [](void*, const char* path) { return remove(path) == 0; },
+        [](void*, const char* path) {
+            FILE* f = fopen(path, "r");
+            if (f) {
+                fclose(f);
+                return true;
             }
-        }
-        
-        config->_oled->clear_popup();
-        config->_oled->popup_msg(
-            "ERROR: Cannot delete old config.\nFilesystem error.", 0
-        );
-        return;
+            return false;
+        },
+        [](void*, const char* path, const char* text) {
+            std::ofstream out(path);
+            if (!out.is_open()) {
+                return false;
+            }
+            out << text;
+            out.close();
+            return !out.fail();
+        },
+    };
+    switch (write_recovery_config(ops, cfg_out_path.c_str(), recoveryYaml)) {
+        case RecoveryWriteResult::Ok:
+            break;
+        case RecoveryWriteResult::DeleteFailed:
+            log_error("Failed to delete existing config");
+            config->_oled->clear_popup();
+            config->_oled->popup_msg("ERROR: Cannot delete old config.\nFilesystem error.", 0);
+            return;
+        case RecoveryWriteResult::OpenFailed:
+            log_error("Failed to open config for writing");
+            config->_oled->clear_popup();
+            config->_oled->popup_msg("ERROR: Cannot write recovery config.\nFilesystem error.", 0);
+            return;
+        case RecoveryWriteResult::VerifyFailed:
+            log_error("Config write verification failed");
+            config->_oled->clear_popup();
+            config->_oled->popup_msg("ERROR: Config verify failed.\nFilesystem error.", 0);
+            return;
     }
 
-    // Step 3: Write new config
-    std::ofstream outputFile(cfg_out_path.c_str());
-    if (!outputFile.is_open()) {
-        log_error("Failed to open config for writing");
-        
-        if (!reformatted) {
-            log_info("Reformatting filesystem...");
-            if (localfs_format(localfsName) == 0) {
-                log_info("Filesystem reformatted successfully");
-                reformatted = true;
-                goto retry_write;  // Try entire sequence again
-            } else {
-                log_error("Failed to format filesystem");
-            }
-        }
-        
-        config->_oled->clear_popup();
-        config->_oled->popup_msg(
-            "ERROR: Cannot write recovery config.\nFilesystem error.", 0
-        );
-        return;
-    }
-
-    outputFile << recoveryYaml;
-    outputFile.close();
-    
-    // Step 4: Verify file exists
-    checkFile = fopen(cfg_out_path.c_str(), "r");
-    if (!checkFile) {
-        log_error("Config write verification failed");
-        
-        if (!reformatted) {
-            log_info("Reformatting filesystem...");
-            if (localfs_format(localfsName) == 0) {
-                log_info("Filesystem reformatted successfully");
-                reformatted = true;
-                goto retry_write;  // Try entire sequence again
-            } else {
-                log_error("Failed to format filesystem");
-            }
-        }
-        
-        config->_oled->clear_popup();
-        config->_oled->popup_msg(
-            "ERROR: Config verify failed.\nFilesystem error.", 0
-        );
-        return;
-    }
-    fclose(checkFile);
-    
     // Show restart message
     config->_oled->clear_popup();
     config->_oled->popup_msg("Restarting...", 0);
@@ -248,6 +212,7 @@ namespace Machine {
         handler.item("board", _board);
         handler.item("name", _name);
         handler.item("meta", _meta);
+        handler.item("profile_id", _profileId);  // d3 4.4 (B3)
 
         handler.section("stepping", _stepping);
 
@@ -635,6 +600,15 @@ namespace Machine {
         // Protect critical pins as backup layer
         protectCriticalPins(detectedBoard);
         
+        // A non-blank local filesystem failed to mount and was left intact
+        // . The user config lives there, so there is nothing to overlay;
+        // raise ConfigAlarm so the machine stays in a clear, recoverable state.
+        if (localfs_damaged) {
+            log_error("Local filesystem failed to mount and is not blank; it was NOT formatted. Use $LocalFS/Format=FORMAT to erase it");
+            sys.state = State::ConfigAlarm;
+            return false;
+        }
+
         // Phase 3: Attempt to load user config as "overlay"
         const char* userConfigFile = config_filename->get();
         if (!userConfigFile || strlen(userConfigFile) == 0) {

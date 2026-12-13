@@ -12,6 +12,8 @@
 #    include <WiFi.h>
 #    include "WifiConfig.h"  //  WiFiConfig::staTxSuspect()
 #    include "../Serial.h"   //  g_net_tx_dirty / g_net_tx_dropped
+#    include "../Pairing/PairingService.h"
+#    include "../Pairing/RevokeRules.h"
 
 // ( r4) [HB] attribution: set while parked in a network socket send (2=telnet).
 // Defined in Protocol.cpp; declared here to avoid pulling in all of Protocol.h.
@@ -30,6 +32,14 @@ namespace WebUI {
         if (_disconnected.load(std::memory_order_acquire) || _wifiClient->connected()) {
             return;
         }
+        bool expected = false;
+        if (_disconnected.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            std::lock_guard<std::mutex> lock(telnetServer._disconnectedMutex);
+            telnetServer._disconnected.push(this);
+        }
+    }
+
+    void TelnetClient::closeNow() {
         bool expected = false;
         if (_disconnected.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
             std::lock_guard<std::mutex> lock(telnetServer._disconnectedMutex);
@@ -117,12 +127,35 @@ namespace WebUI {
 
     int TelnetClient::peek(void) { return _wifiClient->peek(); }
 
-    int TelnetClient::available() { return _wifiClient->available(); }
+    // Pairing (spec 4.6): telnet cannot authenticate, so its input stops the
+    // moment the machine enforces (RevokeRules::inputMayRun with no bound
+    // client), not when TelnetServer::handle next runs on the wifi task. The
+    // mode is read from the Service's lock-free mirror.
+    bool TelnetClient::inputStopped() const {
+        return _disconnected.load(std::memory_order_acquire) || !Pairing::RevokeRules::inputMayRun(Pairing::service().enforcing(), "");
+    }
+
+    // Bytes already saved on _queue (pollLine with no line buffer) are dropped
+    // too, so nothing received in open mode runs after the switch.
+    Channel* TelnetClient::pollLine(char* line) {
+        if (inputStopped()) {
+            flushRx();
+            return nullptr;
+        }
+        return Channel::pollLine(line);
+    }
+
+    int TelnetClient::available() {
+        if (inputStopped()) {
+            return 0;
+        }
+        return _wifiClient->available();
+    }
 
     int TelnetClient::rx_buffer_available() { return WIFI_CLIENT_READ_BUFFER_SIZE - available(); }
 
     int TelnetClient::read(void) {
-        if (_disconnected.load(std::memory_order_acquire)) {
+        if (inputStopped()) {
             return -1;
         }
         auto ret = _wifiClient->read();

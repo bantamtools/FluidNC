@@ -7,6 +7,7 @@
 
 #include <map>
 #include <nvs.h>
+#include "Pairing/ResetRules.h"
 
 // Initialize the configuration subsystem
 void settings_init();
@@ -22,7 +23,11 @@ enum SettingsRestore {
 };
 
 // Restore subsets of settings to default values
-void settings_restore(uint8_t restore_flag);
+// A restore from a non-local channel (channelIsLocal false) skips local-only
+// words (Pairing::ResetRules).
+// False when a coordinate offset reset (SettingsRestore::Parameters) was not
+// persisted (logged); everything else is still reset.
+bool settings_restore(uint8_t restore_flag, bool channelIsLocal);
 
 // This abstract class defines the generic interface that
 // is used to set and get values for all settings independent
@@ -61,6 +66,7 @@ protected:
     const char*   _fullName;
     type_t        _type;
     permissions_t _permissions;
+    bool          _localOnly = false;
 
 public:
     Word(type_t type, permissions_t permissions, const char* description, const char* grblName, const char* fullName);
@@ -69,6 +75,13 @@ public:
     const char*   getName() { return _fullName; }
     const char*   getGrblName() { return _grblName; }
     const char*   getDescription() { return _description; }
+
+    // Mark this setting or command as writable only from a local channel (USB or UART).
+    Word* setLocalOnly() {
+        _localOnly = true;
+        return this;
+    }
+    bool isLocalOnly() const { return _localOnly; }
 };
 
 class Command : public Word {
@@ -129,8 +142,19 @@ public:
     }
 
     static Error eraseNVS(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
-        nvs_erase_all(_handle);
-        return Error::Ok;
+        // The namespace holds local-only words (App Control), so only a local
+        // channel may erase it.
+        switch (Pairing::ResetRules::eraseChecked(
+            out.isLocal(), []() { return nvs_erase_all(_handle) == ESP_OK; }, []() { return nvs_commit(_handle) == ESP_OK; })) {
+            case Pairing::ResetRules::EraseResult::Refused:
+                log_error_to(out, "Settings/Erase can be run only at the machine or over USB.");
+                return Error::AuthenticationFailed;
+            case Pairing::ResetRules::EraseResult::Failed:
+                log_error_to(out, "Settings/Erase failed");
+                return Error::NvsSetFailed;
+            default:
+                return Error::Ok;
+        }
     }
 
     ~Setting() {}
@@ -197,30 +221,75 @@ public:
     int32_t get() { return _currentValue; }
 };
 
+// What Coordinates::load found in NVS.
+enum class CoordsRead {
+    Ok,         // a blob of exactly MAX_N_AXIS floats
+    Missing,    // no blob under this name
+    WrongSize,  // a blob of another size (logged)
+    Error,      // the read failed; what is stored is unknown
+};
+
 class Coordinates {
 private:
     float       _currentValue[MAX_N_AXIS];
+    // The last value read from or successfully written to NVS. A save is
+    // skipped only when it matches this, so a failed write is retried.
+    float       _storedValue[MAX_N_AXIS];
+    bool        _storedValid;
+    bool        _saveFailureLogged;  // one log per run of failed saves
+    // The last load() was a read error: what is stored is unknown, and RAM
+    // holds zeros. set() re-reads before it writes (final fix wave A7).
+    bool        _unread;
     const char* _name;
 
 public:
-    Coordinates(const char* name) : _name(name) {}
+    Coordinates(const char* name) :
+        _currentValue {}, _storedValue {}, _storedValid(false), _saveFailureLogged(false), _unread(false), _name(name) {}
 
     const char* getName() { return _name; }
-    bool        load();
-    void        setDefault() {
+    // Takes the stored value only from a blob of exactly MAX_N_AXIS floats;
+    // otherwise the value is all zeros. Writes nothing. readErr, when given,
+    // receives the nvs_get_blob result.
+    CoordsRead  load(esp_err_t* readErr = nullptr);
+    // False when the zeros were not persisted (see set).
+    bool        setDefault() {
         float zeros[MAX_N_AXIS] = {
             0.0,
         };
-        set(zeros);
+        return set(zeros);
     };
     // Copy the value to an array
     void get(float* value) { memcpy(value, _currentValue, sizeof(_currentValue)); }
     // Return a pointer to the array
     const float* get() { return _currentValue; }
-    void         set(float* value);
+    // The value takes effect in RAM whatever happens to the NVS write; false
+    // when that write failed (already logged). `axes` (a bit per axis) names
+    // the axes the caller changed; the others hold what get() gave. After a
+    // boot read error the stored offset is re-read first: if that read works,
+    // the axes not named take their stored values, and the merged value is
+    // written; if it still fails, the value applies in RAM only and nothing
+    // is written (false). Callers read the applied value back with get().
+    bool         set(float* value, size_t axes = ~size_t(0));
 };
 
 extern Coordinates* coords[CoordIndex::End];
+
+// The NVS calls behind Coordinates::load and ::set (one blob of n floats under
+// the coordinate system's name), with nvs_get_blob / nvs_set_blob results.
+// Device: Settings.cpp; env:pausesim: a fake in hostsim/host_protocol.cpp.
+esp_err_t coords_read_blob(const char* name, void* out, size_t* len);
+esp_err_t coords_persist_blob(const char* name, const float* value, size_t n);
+
+// Boot: loads each of the n coordinate systems and writes the default zeros
+// only where the key is missing or the blob is the wrong size. After a read
+// error the zeros apply in RAM for this session and nothing is written, so a
+// stored offset that could not be read survives; all such errors share one
+// log line.
+void coords_load_at_boot(Coordinates* const* list, size_t n);
+
+// $RST=# and the factory reset: every coordinate system to zeros. False when
+// any of them was not persisted (each one is still tried, and is zero in RAM).
+bool coords_reset_all(Coordinates* const* list, size_t n);
 
 class StringSetting : public Setting {
 private:

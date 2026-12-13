@@ -60,6 +60,10 @@ namespace Stepper {
 #ifdef PAUSESIM
     // Host simulator only: read-only view of the file-static segment prep state.
     const st_prep_t& debug_prep();
+    // Host simulator only: no segment executing and none buffered. A NULL
+    // exec_segment alone is not idle: prepped segments wait in the ring until
+    // the ISR pops them. The coordinate-write recorder reads it.
+    bool debug_is_idle();
     // Host simulator only: segments published to the ISR with n_step == 0.
     extern uint32_t debug_zero_step_segments;
 #endif

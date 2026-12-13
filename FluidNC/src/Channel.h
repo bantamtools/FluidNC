@@ -26,6 +26,9 @@
 #include <atomic>
 #include <cstdint>
 
+template <class T>
+class KillList;  // KillList.h
+
 class Channel : public Stream {
 public:
     static const int maxLine = 255;
@@ -64,6 +67,13 @@ protected:
     // the polling task, and core-1 (InputFile); a non-atomic check-then-set
     // would let two callers both win and enqueue the pointer twice -> double free.
     std::atomic<bool> _killed { false };
+
+    // (Task 22b) Link in AllChannels' pending-deletion list (KillList.h).
+    // Written only by KillList: by the one kill() whose setKilled() won, then by
+    // the poller's drain. Never read by anything else.
+    Channel* _killNext = nullptr;
+    template <class T>
+    friend class KillList;
 
     // Number of queued output messages (LogMessage) that still hold a raw
     // pointer to this channel and have not yet been delivered. The output
@@ -109,6 +119,11 @@ public:
     virtual Channel* pollLine(char* line);
     virtual void     ack(Error status);
     const char*      name() { return _name; }
+
+    // A local channel is one at the machine or over a cable: USB or UART.
+    // Network channels (HTTP, WebSocket, telnet) are not local. Local-only
+    // settings and commands refuse writes from any other channel.
+    virtual bool isLocal() const { return false; }
 
     // ( Phase-2 Stage 1) Drain this channel's TX ring, doing the actual
     // (possibly blocking) socket send. Network channels (WSChannel/TelnetClient)

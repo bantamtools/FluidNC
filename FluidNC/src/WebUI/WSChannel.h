@@ -9,7 +9,9 @@
 #include <cstring>
 #include <list>
 #include <map>
+#include <string>
 #include <atomic>
+#include <optional>
 
 class WebSocketsServer;
 
@@ -67,6 +69,8 @@ namespace WebUI {
 
         ~WSChannel();
 
+        Channel* pollLine(char* line) override;
+
         int read() override;
         int available() override {
             lockInput();
@@ -87,6 +91,14 @@ namespace WebUI {
 
         uint32_t txDropped() const { return _tx.dropped(); }
 
+        // The paired client that signed this socket's open while enforcing;
+        // empty for a socket opened in open mode. Set once, before the channel
+        // is registered, and never changed. wifi_task only.
+        const std::string& clientId() const { return _clientId; }
+        void               setClientId(const std::string& id) { _clientId = id; }
+
+        WebSocketsServer* server() const { return _server; }
+
     private:
         // ( Stage 2 / M4) Guards _queue against the wifi_task push vs the poller
         // front/pop/size race. portMUX (not std::mutex): the poller (tier 2/3) must spin
@@ -101,10 +113,15 @@ namespace WebUI {
         // read on the poller; a plain bool races across those tasks.
         std::atomic<bool> _dead { false };
 
+        // The machine enforces and this socket has no bound client.
+        bool inputStopped() const;
+
         WebSocketsServer* _server;
         uint8_t           _clientNum;
 
         std::string _output_line;
+
+        std::string _clientId;
 
         // ( Phase-2 Stage 1) TX ring: output_loop appends complete lines
         // (one record == one sendBIN frame); the drain sends them. 512 B (MAX_RECORD
@@ -130,7 +147,18 @@ namespace WebUI {
         static std::list<WSChannel*>         _webWsChannels;
 
         static WSChannel* _lastWSChannel;
-        static WSChannel* getWSChannel(int pageid);
+        // The number of _lastWSChannel's live socket, found by pointer compare
+        // (never dereferenced); nullopt when it is not registered.
+        static std::optional<uint8_t> lastWSChannelNum();
+        // The registered channel of socket num, or nullptr (also for nullopt).
+        static WSChannel* channelOf(std::optional<uint8_t> num);
+        // Raised by the Service::onAuthChange listener (any task, RAM only);
+        // taken by serviceAuthChange() on the wifi task.
+        static std::atomic<bool> _authChanged;
+        // requestClientId: the client that signed the HTTP request (the gate's
+        // outClientId), empty when unsigned. While enforcing there is no
+        // fallback to the last socket and the socket must be bound to it.
+        static WSChannel* getWSChannel(int pageid, const std::string& requestClientId);
 
     public:
         static bool isLive(uint8_t num, const WSChannel* channel);  // (HC-24) pointer compare only
@@ -138,8 +166,21 @@ namespace WebUI {
         static void removeChannel(uint8_t num);
         static void removeAllChannels();
 
-        static bool runGCode(int pageid, std::string cmd);
-        static bool sendError(int pageid, std::string error);
+        // Pairing (spec 4.7). noteAuthChange is the onAuthChange listener's
+        // whole body: it only raises a flag (it runs under the Service's
+        // writer lock, on the task that ran the transaction). The wifi task
+        // calls serviceAuthChange on every poll; when the flag was raised it
+        // runs dropUnauthorized, which closes every socket opened in open mode
+        // (while enforcing) and every socket of a device no longer paired,
+        // then keeps _lastWSChannel only while open and its socket survives;
+        // it is withheld while the sweep runs, so a sweep that throws leaves
+        // none (RevokeRules::fallbackAfterChange). wifi_task only.
+        static void noteAuthChange();
+        static void serviceAuthChange();
+        static void dropUnauthorized();
+
+        static bool runGCode(int pageid, std::string cmd, const std::string& requestClientId);
+        static bool sendError(int pageid, std::string error, const std::string& requestClientId);
         static void sendPing();
         static void handleEvent(WebSocketsServer* server, uint8_t num, uint8_t type, uint8_t* payload, size_t length);
     };

@@ -3,12 +3,16 @@
 #include "Machine/MachineConfig.h"
 #include "SettingsDefinitions.h"   // : completion_marking
 #include "Screensaver.h"
+#include "Pairing/PairMenuText.h"
+#include "Pairing/PairingService.h"
+#include "Pairing/FlowBook.h"
 #include "WebUI/WifiConfig.h"
 #include "SDFiles/MenuSortConfig.h"   // menuSortMode for the live re-sort
 #include "SDFiles/NextRunFile.h"
 #include "SDFiles/SDMenu.h"
 #include "Driver/sdmmc.h"             // sd_card_is_present, sd_unavailable_msg
 #include <cstring>  // strrchr
+#include <new>      // std::bad_alloc: open_paired_menu stages its rows
 #include <mutex>    // std::lock_guard — arena lock for the live re-sort
 #include <Esp.h>
 #include <WiFi.h>
@@ -34,6 +38,9 @@ Menu::Menu()
     _wifi_info_menu = new struct ListType;
     _next_file_ordering_menu = new struct ListType;
     _screensaver_menu = new struct ListType;
+    _paired_menu = new struct ListType;
+    _pair_confirm_menu = new struct ListType;
+    _pair_window_menu = new struct ListType;
     // _fw_update_menu = new struct ListType;
 
     // Initialize the menus
@@ -51,6 +58,9 @@ Menu::Menu()
     init(_wifi_info_menu, _settings_menu);
     init(_next_file_ordering_menu, _settings_menu);
     init(_screensaver_menu, _settings_menu);
+    init(_paired_menu, _settings_menu);
+    init(_pair_confirm_menu, _paired_menu);
+    init(_pair_window_menu, _settings_menu);
 
     // Set main menu as current
     _current_menu = _main_menu;
@@ -67,9 +77,12 @@ Menu::Menu()
     strcpy(_confirm_menu->title, "Confirm");
     strcpy(_homing_choice_menu->title, "Machine Not Homed");
     strcpy(_run_menu->title, "Run Menu");
-    strcpy(_wifi_info_menu->title, "WiFi Status");
+    strcpy(_wifi_info_menu->title, kWifiStatusLabel);
     strcpy(_next_file_ordering_menu->title, "Next File Ordering");
     strcpy(_screensaver_menu->title, "Screensaver");
+    strcpy(_paired_menu->title, "Paired devices");
+    strcpy(_pair_confirm_menu->title, "Confirm");
+    strcpy(_pair_window_menu->title, kPairNewDeviceLabel);
 
     _recent_file_is_new_upload = false;
 
@@ -98,6 +111,9 @@ Menu::~Menu() {
     remove_entries(_wifi_info_menu);
     remove_entries(_next_file_ordering_menu);
     remove_entries(_screensaver_menu);
+    remove_entries(_paired_menu);
+    remove_entries(_pair_confirm_menu);
+    remove_entries(_pair_window_menu);
 
     // Deallocate memory for the menus
     delete(_version_menu);
@@ -114,6 +130,9 @@ Menu::~Menu() {
     delete(_wifi_info_menu);
     delete(_next_file_ordering_menu);
     delete(_screensaver_menu);
+    delete(_paired_menu);
+    delete(_pair_confirm_menu);
+    delete(_pair_window_menu);
 }
 
 // Returns true if the current menu is the files menu
@@ -975,12 +994,12 @@ void Menu::build(void) {
     board_name_str[LIST_NAME_MAX_STR - 1] = '\0';
     char wifi_mode_str[LIST_NAME_MAX_STR];
     switch (config->_wifiMode) {
-        case -1: snprintf(wifi_mode_str, sizeof(wifi_mode_str), "WiFi: -1 (user setting)"); break;
-        case 0:  snprintf(wifi_mode_str, sizeof(wifi_mode_str), "WiFi: 0 (Off)"); break;
-        case 1:  snprintf(wifi_mode_str, sizeof(wifi_mode_str), "WiFi: 1 (STA)"); break;
-        case 2:  snprintf(wifi_mode_str, sizeof(wifi_mode_str), "WiFi: 2 (AP)"); break;
-        case 3:  snprintf(wifi_mode_str, sizeof(wifi_mode_str), "WiFi: 3 (STA>AP)"); break;
-        default: snprintf(wifi_mode_str, sizeof(wifi_mode_str), "WiFi: %d", config->_wifiMode); break;
+        case -1: snprintf(wifi_mode_str, sizeof(wifi_mode_str), "Wi-Fi: -1 (user setting)"); break;
+        case 0:  snprintf(wifi_mode_str, sizeof(wifi_mode_str), "Wi-Fi: 0 (Off)"); break;
+        case 1:  snprintf(wifi_mode_str, sizeof(wifi_mode_str), "Wi-Fi: 1 (STA)"); break;
+        case 2:  snprintf(wifi_mode_str, sizeof(wifi_mode_str), "Wi-Fi: 2 (AP)"); break;
+        case 3:  snprintf(wifi_mode_str, sizeof(wifi_mode_str), "Wi-Fi: 3 (STA>AP)"); break;
+        default: snprintf(wifi_mode_str, sizeof(wifi_mode_str), "Wi-Fi: %d", config->_wifiMode); break;
     }
 
     add_entry(_version_menu, NULL, NULL, BACK_LABEL);
@@ -999,12 +1018,17 @@ void Menu::build(void) {
 // contents (file lists, confirm entries, etc). Safe to call after
 // remove_entries(_settings_menu) for a targeted refresh.
 void Menu::build_settings_menu() {
+    try {
+        _plotter_id = Pairing::MenuText::plotterIdLabel(Pairing::service().kid());
+    } catch (...) {
+        _plotter_id.clear();  // short of heap: the row is left out
+    }
     add_entry(_settings_menu, NULL, NULL, BACK_LABEL);
     add_entry(_settings_menu, _version_menu, NULL, "Version");
     add_entry(_settings_menu, _jogging_menu, NULL, "Jog mode");
     // WiFi Status submenu — before toggle so user sees status first
     if (WebUI::wifi_config.isOn()) {
-        add_entry(_settings_menu, _wifi_info_menu, NULL, "WiFi Status");
+        add_entry(_settings_menu, _wifi_info_menu, NULL, kWifiStatusLabel);
         rebuild_wifi_status();
     }
     // WiFi toggle menu item
@@ -1018,16 +1042,45 @@ void Menu::build_settings_menu() {
         // would lie. wifi_config.isOn() matches the source of truth
         // used everywhere else (and by the _wifiMode>0 branch below).
         if (WebUI::wifi_config.isOn()) {
-            add_entry(_settings_menu, NULL, NULL, "Turn WiFi OFF");
+            add_entry(_settings_menu, NULL, NULL, kWifiOffLabel);
         } else {
-            add_entry(_settings_menu, NULL, NULL, "Turn WiFi ON");
+            add_entry(_settings_menu, NULL, NULL, kWifiOnLabel);
         }
     } else if (config->_wifiMode > 0) {
         if (WebUI::wifi_config.isOn()) {
-            add_entry(_settings_menu, NULL, NULL, "Turn WiFi OFF");
+            add_entry(_settings_menu, NULL, NULL, kWifiOffLabel);
         } else {
-            add_entry(_settings_menu, NULL, NULL, "WiFi: Reboot to enable");
+            add_entry(_settings_menu, NULL, NULL, kWifiRebootLabel);
         }
+    }
+    // : app control (the /api/v2 job routes: upload, start, pause, cancel)
+    // is off until the operator turns it on here. Named like the WiFi toggle:
+    // the label is the action. Not offered when the config forces WiFi off.
+    if (config->_wifiMode != 0 && api_v2_enable != nullptr) {
+        add_entry(_settings_menu, NULL, NULL, api_v2_enable->get() != 0 ? kAppControlOffLabel : kAppControlOnLabel);
+    }
+    // Pairing: manage the paired devices. The items open lists and confirms
+    // (Protocol.cpp), so only "Paired devices" has a child menu. Not offered
+    // when the config forces Wi-Fi off. "Pair new device" (the code flow)
+    // needs the display and its buttons, so it is offered only when the
+    // display driver was created.
+    _access_row = nullptr;
+    if (config->_wifiMode != 0) {
+        // : the access mode, in Studio's words, as an inert status row.
+        // Added at the longer label so refresh_access_row() rewrites it in
+        // place; the real label is written straight after.
+        if (add_entry(_settings_menu, NULL, NULL, Pairing::MenuText::accessLabel(true))) {
+            for (ListNodeType* e = _settings_menu->head; e != nullptr; e = e->next) {
+                _access_row = e;  // the row just added is the last one
+            }
+            refresh_access_row();
+        }
+        if (config->_oled != nullptr && config->_oled->isUsable()) {
+            add_entry(_settings_menu, NULL, NULL, kPairNewDeviceLabel);
+        }
+        add_entry(_settings_menu, _paired_menu, NULL, kPairedDevicesLabel);
+        add_entry(_settings_menu, NULL, NULL, kForgetAllLabel);
+        add_entry(_settings_menu, NULL, NULL, kAllowOpenLabel);
     }
     // : completed-file marking toggle. Label reflects current state.
     if (completion_marking != nullptr && completion_marking->get() != 0) {
@@ -1219,8 +1272,373 @@ void Menu::set_screensaver_timeout_index(int index) {
 // and all other menu state. Uses non-recursive remove_entries()
 // which frees link nodes but not child submenus.
 void Menu::rebuild_settings_menu() {
+    _access_row = nullptr;  // freed by remove_entries
     remove_entries(_settings_menu);
     build_settings_menu();
+}
+
+void Menu::refresh_access_row() {
+    static_assert(sizeof("Access: Open") <= sizeof("Access: Locked"), "the row is allocated at the Locked label");
+    if (_access_row == nullptr || _access_row->display_name == nullptr) {
+        return;
+    }
+    const char* want = Pairing::MenuText::accessLabel(Pairing::service().enforcing());
+    if (strcmp(_access_row->display_name, want) != 0) {
+        strcpy(_access_row->display_name, want);
+    }
+}
+
+// Pairing menus. The rows come from the Service's public list(); the menu
+// never holds a key. Each row is built together with its device ID, all in
+// staging, and swapped in only once every row exists: a failed allocation
+// leaves the previous menu, IDs and labels as they were, so a shown row can
+// never target another device. (list() takes only the Service's _state,
+// which the poller never takes, so calling it with the poller suspended is
+// safe.)
+bool Menu::open_paired_menu() {
+    std::vector<std::string> ids, labels;
+    try {
+        const auto devices = Pairing::service().list();
+        ids.reserve(devices.size());
+        labels.reserve(devices.size());
+        for (const auto& d : devices) {
+            labels.push_back(Pairing::MenuText::deviceLabel(d.name, d.clientId));
+            ids.push_back(d.clientId);
+        }
+    } catch (const std::bad_alloc&) {
+        log_error("Paired devices: out of memory");
+        return false;
+    }
+    ListType staged {};
+    bool     ok = add_entry(&staged, NULL, NULL, BACK_LABEL);
+    for (size_t i = 0; ok && i < labels.size(); ++i) {
+        ok = add_entry(&staged, NULL, NULL, labels[i].c_str());
+    }
+    if (ok && ids.empty()) {
+        ok = add_entry(&staged, NULL, NULL, "No paired devices");
+    }
+    if (!ok) {
+        remove_entries(&staged);
+        log_error("Paired devices: out of memory");
+        return false;
+    }
+    // Commit: nothing below allocates or throws.
+    remove_entries(_paired_menu);
+    _paired_menu->head        = staged.head;
+    _paired_menu->active_head = staged.active_head;
+    _paired_ids.swap(ids);
+    _paired_labels.swap(labels);
+    _current_menu = _paired_menu;
+    if (config->_oled) {
+        config->_oled->refresh_display();
+    }
+    return true;
+}
+
+int Menu::paired_selected_index() {
+    if (_current_menu != _paired_menu) {
+        return -1;
+    }
+    int idx = -1;  // the Back row is position 0
+    for (ListNodeType* e = _paired_menu->head; e != nullptr; e = e->next, ++idx) {
+        if (e->selected) {
+            return (idx >= 0 && idx < (int)_paired_ids.size()) ? idx : -1;
+        }
+    }
+    return -1;
+}
+
+// The rows, the title and the target are all built in staging first (final
+// fix wave A4, as open_paired_menu): if any allocation fails, the screen
+// keeps the current menu and shows a popup, and never switches to an empty
+// or partial confirmation. Cancel is the first row, so it is the row
+// selected when the confirm opens.
+void Menu::open_pair_confirm(PairAction action, int deviceIndex) {
+    if (action == PairAction::None) {
+        return;
+    }
+    if (action == PairAction::ForgetOne && (deviceIndex < 0 || deviceIndex >= (int)_paired_ids.size())) {
+        return;
+    }
+    std::string target;
+    char        title[sizeof(_pair_confirm_menu->title)] = {};
+    ListType    staged {};
+    bool        ok = add_entry(&staged, NULL, NULL, kPairCancelLabel);
+    try {
+        switch (action) {
+            case PairAction::ForgetOne:
+                target = _paired_ids[deviceIndex];
+                // : the name (deviceLabel, up to 20 characters) on its
+                // own inert row, so the title does not cut it short.
+                snprintf(title, sizeof(title), "%s", Pairing::MenuText::kForgetTitle);
+                ok = ok && add_entry(&staged, NULL, NULL, _paired_labels[deviceIndex].c_str());
+                ok = ok && add_entry(&staged, NULL, NULL, kPairForgetConfirmLabel);
+                break;
+            case PairAction::ForgetAll:
+                snprintf(title, sizeof(title), "%s", "Forget all devices?");
+                ok = ok && add_entry(&staged, NULL, NULL, kPairForgetAllConfirm);
+                break;
+            case PairAction::AllowOpen:
+                snprintf(title, sizeof(title), "%s", "Allow open access?");
+                // "Any device on the network will control this machine.
+                // Continue?", wrapped by hand to the 126 px row width; the
+                // rows are inert. Matches Studio's copy .
+                ok = ok && add_entry(&staged, NULL, NULL, "Any device on the");
+                ok = ok && add_entry(&staged, NULL, NULL, "network will control");
+                ok = ok && add_entry(&staged, NULL, NULL, "this machine.");
+                ok = ok && add_entry(&staged, NULL, NULL, "Continue?");
+                ok = ok && add_entry(&staged, NULL, NULL, kPairAllowOpenConfirm);
+                break;
+            case PairAction::None:
+                break;
+        }
+    } catch (const std::bad_alloc&) {
+        ok = false;
+    }
+    if (!ok) {
+        remove_entries(&staged);
+        log_error("Pairing confirm: out of memory");
+        if (config->_oled) {
+            try {
+                config->_oled->popup_msg("Out of memory");
+            } catch (...) {}  // best effort
+        }
+        return;
+    }
+    // Commit: nothing below allocates or throws.
+    remove_entries(_pair_confirm_menu);
+    _pair_confirm_menu->head        = staged.head;
+    _pair_confirm_menu->active_head = staged.active_head;
+    memcpy(_pair_confirm_menu->title, title, sizeof(title));
+    _pair_target_id.swap(target);
+    _pair_action               = action;
+    _pair_confirm_menu->parent = (action == PairAction::ForgetOne) ? _paired_menu : _settings_menu;
+    _current_menu              = _pair_confirm_menu;
+    if (config->_oled) {
+        config->_oled->refresh_display();
+    }
+}
+
+PairConfirmRow Menu::pair_confirm_selected_row() {
+    if (_current_menu != _pair_confirm_menu) {
+        return PairConfirmRow::None;
+    }
+    for (ListNodeType* e = _pair_confirm_menu->head; e != nullptr; e = e->next) {
+        if (e->selected) {
+            if (e == _pair_confirm_menu->head) {
+                return PairConfirmRow::Cancel;
+            }
+            return e->next == nullptr ? PairConfirmRow::Action : PairConfirmRow::Text;
+        }
+    }
+    return PairConfirmRow::None;
+}
+
+void Menu::close_pair_confirm() {
+    const bool toList = (_pair_action == PairAction::ForgetOne);
+    _pair_action      = PairAction::None;
+    _pair_target_id.clear();
+    // Back to the paired list, rebuilt (the forgotten device is gone); if it
+    // cannot be rebuilt, to Settings rather than to a stale list.
+    if (!toList || !open_paired_menu()) {
+        _current_menu = _settings_menu;
+        if (config->_oled) {
+            config->_oled->refresh_display();
+        }
+    }
+}
+
+// ---- "Pair new device" ----
+// Lock order and threading: see Menu.h (is_pair_window_menu). Nothing here
+// logs the code or the client name.
+
+namespace {
+
+// The rows of the pair screen own a LIST_NAME_MAX_STR buffer each, so a
+// countdown rewrites their text in place without allocating.
+void copyPairRowText(char* dst, const std::string& src) {
+    size_t n = src.size() < LIST_NAME_MAX_STR - 1 ? src.size() : LIST_NAME_MAX_STR - 1;
+    // Never split a UTF-8 sequence.
+    while (n > 0 && n < src.size() && (static_cast<unsigned char>(src[n]) & 0xC0) == 0x80) {
+        --n;
+    }
+    memcpy(dst, src.data(), n);
+    dst[n] = '\0';
+}
+
+}  // namespace
+
+bool Menu::pair_tick() {
+    std::unique_lock<std::mutex> lock(_pair_lock, std::try_to_lock);
+    if (!lock.owns_lock() || !is_pair_window_menu()) {
+        return false;  // a press holds it, or it has left the screen
+    }
+    pair_read();
+    pair_show();
+    return Pairing::MenuText::pairKeepsAwake(_pair_view, _pair_outcome);
+}
+
+void Menu::pair_read() {
+    const uint64_t now  = Pairing::nowMs();
+    const bool     want = !_pair_outcome.present;
+    bool           got  = false;
+    try {
+        // view first: takeOutcome does not apply deadlines.
+        Pairing::service().withBook([&](Pairing::FlowBook& b) {
+            _pair_view = b.code.view(now);
+            if (want) {
+                got = b.code.takeOutcome(_pair_outcome.state, _pair_outcome.reason, _pair_outcome.clientName);
+            }
+        });
+    } catch (...) {
+        // Short of heap: keep the last view; the next tick tries again.
+    }
+    if (want) {
+        _pair_outcome.present = got;
+    }
+}
+
+void Menu::pair_show() {
+    try {
+        Pairing::MenuText::pairScreen(_pair_view, _pair_outcome, _pair_screen);
+    } catch (...) {
+        return;  // short of heap: keep what is shown (and its id)
+    }
+    show_pair_screen(_pair_screen);
+    _pair_shown_id = _pair_view.sessionId;
+}
+
+void Menu::open_pair_window_menu() {
+    _sd_browse_active         = false;  // also reached from a file list (auto-show)
+    _pair_window_menu->parent = _settings_menu;
+    _pair_roles.clear();                  // rebuild: the default row is selected
+    _pair_window_menu->title[0] = '\0';  // and the header is drawn
+    _current_menu               = _pair_window_menu;
+    pair_show();
+}
+
+void Menu::close_pair_window_menu() {
+    std::lock_guard<std::recursive_mutex> lk(_sd_table.mutex());
+    _current_menu = _settings_menu;
+    remove_entries(_pair_window_menu);
+    _pair_roles.clear();
+    if (config->_oled) {
+        config->_oled->refresh_display();
+    }
+}
+
+void Menu::show_pair_screen(const Pairing::MenuText::Screen& s) {
+    // The menu draw (show_menu) holds this lock while it reads the rows.
+    std::lock_guard<std::recursive_mutex> lk(_sd_table.mutex());
+
+    bool redrawAll  = false;
+    bool redrawRows = false;
+
+    char title[sizeof(_pair_window_menu->title)];
+    {
+        size_t n = s.title.size() < sizeof(title) - 1 ? s.title.size() : sizeof(title) - 1;
+        memcpy(title, s.title.data(), n);
+        title[n] = '\0';
+    }
+    if (strcmp(title, _pair_window_menu->title) != 0) {
+        memcpy(_pair_window_menu->title, title, sizeof(title));
+        redrawAll = true;
+    }
+
+    bool same = s.rows.size() == _pair_roles.size();
+    for (size_t i = 0; same && i < s.rows.size(); ++i) {
+        same = s.rows[i].role == _pair_roles[i];
+    }
+    if (same) {
+        // Same roles: rewrite the texts in place and keep the selection.
+        char                  buf[LIST_NAME_MAX_STR];
+        ListNodeType*         node = _pair_window_menu->head;
+        for (size_t i = 0; i < s.rows.size() && node != nullptr; ++i, node = node->next) {
+            copyPairRowText(buf, s.rows[i].text);
+            if (strcmp(buf, node->display_name) != 0) {
+                memcpy(node->display_name, buf, strlen(buf) + 1);
+                redrawRows = true;
+            }
+        }
+    } else {
+        remove_entries(_pair_window_menu);
+        _pair_roles.clear();
+        bool ok = true;
+        for (size_t i = 0; ok && i < s.rows.size(); ++i) {
+            ok = add_entry(_pair_window_menu, NULL, NULL, "");
+            if (!ok) {
+                break;
+            }
+            ListNodeType* tail = _pair_window_menu->head;
+            while (tail->next != nullptr) {
+                tail = tail->next;
+            }
+            char* text = static_cast<char*>(malloc(LIST_NAME_MAX_STR));
+            if (text == nullptr) {
+                ok = false;
+                break;
+            }
+            free(tail->display_name);
+            tail->display_name = text;
+            copyPairRowText(text, s.rows[i].text);
+        }
+        if (ok) {
+            try {
+                for (const auto& row : s.rows) {
+                    _pair_roles.push_back(row.role);
+                }
+            } catch (...) {
+                ok = false;
+            }
+        }
+        // Logged once per failing streak: the rebuild is retried every tick,
+        // and a warning per tick would flood the log while heap stays short.
+        static bool lowMemLogged = false;
+        if (!ok) {
+            // Short of heap: show nothing selectable rather than rows whose
+            // roles are unknown. The next tick tries again.
+            if (!lowMemLogged) {
+                log_warn("Pairing: low memory building the pair screen");
+                lowMemLogged = true;
+            }
+            remove_entries(_pair_window_menu);
+            _pair_roles.clear();
+        } else {
+            lowMemLogged = false;
+            // Select the default row and scroll it into the 4-row window.
+            ListNodeType* node = _pair_window_menu->head;
+            for (size_t i = 0; node != nullptr; ++i, node = node->next) {
+                node->selected = (i == s.defaultRow);
+            }
+            _pair_window_menu->active_head = _pair_window_menu->head;
+            for (size_t i = 0; i + 3 < s.defaultRow && _pair_window_menu->active_head != nullptr; ++i) {
+                _pair_window_menu->active_head = _pair_window_menu->active_head->next;
+            }
+        }
+        redrawAll = true;
+    }
+
+    if (!is_pair_window_menu() || config->_oled == nullptr) {
+        return;
+    }
+    if (redrawAll) {
+        config->_oled->refresh_display();  // the header carries the title
+    } else if (redrawRows) {
+        config->_oled->refresh_display(true);
+    }
+}
+
+int Menu::pair_selected_role() {
+    if (_current_menu != _pair_window_menu) {
+        return -1;
+    }
+    size_t idx = 0;
+    for (ListNodeType* e = _pair_window_menu->head; e != nullptr; e = e->next, ++idx) {
+        if (e->selected) {
+            return idx < _pair_roles.size() ? static_cast<int>(_pair_roles[idx]) : -1;
+        }
+    }
+    return -1;
 }
 
 void Menu::rebuild_wifi_status() {
@@ -1232,7 +1650,7 @@ void Menu::rebuild_wifi_status() {
     // than early-returning, which would leave whatever the menu rendered
     // last (often a stale "Connected" body) on screen. See issue.
     if (!WebUI::wifi_config.isOn()) {
-        strcpy(_wifi_info_menu->title, "WiFi: Disabled");
+        strcpy(_wifi_info_menu->title, "Wi-Fi: Disabled");
         add_entry(_wifi_info_menu, NULL, NULL, "Radio is off");
         return;
     }
@@ -1244,18 +1662,18 @@ void Menu::rebuild_wifi_status() {
 
     if (sta_connected) {
         // STA connected (either pure STA or STA>AP that succeeded)
-        strcpy(_wifi_info_menu->title, "WiFi Status: Connected");
+        strcpy(_wifi_info_menu->title, "Wi-Fi Status: Connected");
         add_entry(_wifi_info_menu, NULL, NULL, "Connected to network:");
         add_entry(_wifi_info_menu, NULL, NULL, WiFi.SSID().c_str());
         snprintf(buf, sizeof(buf), "IP: %s", IP_string(WiFi.localIP()).c_str());
         add_entry(_wifi_info_menu, NULL, NULL, buf);
     } else if (wm == WIFI_MODE_AP || wm == WIFI_MODE_APSTA) {
         // Running as AP — intentional or fallback?
-        strcpy(_wifi_info_menu->title, "WiFi Status: Hotspot");
+        strcpy(_wifi_info_menu->title, "Wi-Fi Status: Hotspot");
         if (configured_mode == WebUI::WiFiFallback) {
             add_entry(_wifi_info_menu, NULL, NULL, "Hotspot (fallback mode):");
         } else {
-            add_entry(_wifi_info_menu, NULL, NULL, "WiFi Hotspot:");
+            add_entry(_wifi_info_menu, NULL, NULL, "Wi-Fi Hotspot:");
         }
         add_entry(_wifi_info_menu, NULL, NULL, WebUI::wifi_ap_ssid->get());
         snprintf(buf, sizeof(buf), "Pass: %s", WebUI::wifi_ap_password->get());
@@ -1264,7 +1682,7 @@ void Menu::rebuild_wifi_status() {
         add_entry(_wifi_info_menu, NULL, NULL, buf);
     } else {
         // STA mode, not connected
-        strcpy(_wifi_info_menu->title, "WiFi: Not connected");
+        strcpy(_wifi_info_menu->title, "Wi-Fi: Not connected");
         add_entry(_wifi_info_menu, NULL, NULL, "Not connected");
         add_entry(_wifi_info_menu, NULL, NULL, WebUI::wifi_sta_ssid->get());
         add_entry(_wifi_info_menu, NULL, NULL, "IP: <not connected>");
@@ -1272,6 +1690,13 @@ void Menu::rebuild_wifi_status() {
 
     snprintf(buf, sizeof(buf), "Host: %s", WebUI::wifi_hostname->get());
     add_entry(_wifi_info_menu, NULL, NULL, buf);
+
+    // : the plotter ID, to compare with the Plotter ID Studio shows.
+    // Left out when there is no usable device key. Cached (_plotter_id):
+    // this also runs on the polling task.
+    if (!_plotter_id.empty()) {
+        add_entry(_wifi_info_menu, NULL, NULL, _plotter_id.c_str());
+    }
 }
 
 // Rebuilds the menu system (e.g., after machine type is determined)
@@ -1283,10 +1708,16 @@ void Menu::rebuild(void) {
         _current_menu = _main_menu;
     }
 
+    // The pairing menus are emptied below
+    if (_current_menu == _paired_menu || _current_menu == _pair_confirm_menu || _current_menu == _pair_window_menu) {
+        _current_menu = _main_menu;
+    }
+
     // Clear all existing menu entries first
     remove_entries(_main_menu);
     remove_entries_recursive(_files_menu);     // Use recursive to free dynamic directory menus
     remove_entries(_jogging_menu);
+    _access_row = nullptr;  // freed by remove_entries
     remove_entries(_settings_menu);
     remove_entries(_version_menu);
     remove_entries(_run_menu);
@@ -1298,6 +1729,10 @@ void Menu::rebuild(void) {
     remove_entries(_wifi_info_menu);
     remove_entries(_next_file_ordering_menu);  // 
     remove_entries(_screensaver_menu);
+    remove_entries(_paired_menu);
+    remove_entries(_pair_confirm_menu);
+    remove_entries(_pair_window_menu);
+    _pair_roles.clear();  // the rows are gone: the next show rebuilds them
 
     // Rebuild the menu structure with current config
     build();

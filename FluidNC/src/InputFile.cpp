@@ -6,6 +6,8 @@
 
 #include "CompletionMark.h"
 #include "FileEndOutcome.h"
+#include "JobRecord.h"  // d3 hooks J7-J11, J16-J18; J3 is JobLaunch::execute's
+#include "JobLaunch.h"  // mayEmit: the PD11 gate on every JobRec call here
 #include "Report.h"
 #include "Protocol.h"
 #include "Machine/MachineConfig.h"  // config
@@ -15,12 +17,35 @@
 #include <utility>   // std::move, used in the Error::Eof block below
 
 InputFile::InputFile(const char* defaultFs, const char* path, WebUI::AuthenticationLevel auth_level, Channel& out) :
-    FileStream(path, "r", defaultFs), _auth_level(auth_level), _out(out), _line_num(0)  {
+    InputFile(defaultFs, path, auth_level, out, JobRec::Admission {}) {
+    startJob();  // a display-only open keeps every open side effect (PD11)
+}
+
+InputFile::InputFile(const char*                defaultFs,
+                     const char*                path,
+                     WebUI::AuthenticationLevel auth_level,
+                     Channel&                   out,
+                     const JobRec::Admission&   job) :
+    FileStream(path, "r", defaultFs),
+    _auth_level(auth_level), _out(out), _line_num(0), _job(job) {
     // Editors such as older Windows Notepad begin UTF-8 files with a byte-order
     // mark, which the G-code parser would reject as a stray token on line 1.
     skipUtf8Bom();
-    log_info("Run file opened");  // Used by OLED for elapsed time
+    // The open side effects below wait for startJob(): a job instance is
+    // started only once J3 has accepted it, so a stale launch that execute
+    // discards (F11) touches neither the OLED nor the parser state.
+}
+
+void InputFile::startJob() {
+    if (_started) {
+        return;
+    }
+    _started = true;
+    // Reset per-job state before anything that can throw (the log allocates):
+    // if this throws, protocol_execute_job_file's catch deletes the file and
+    // ~InputFile must not see the previous job's program-end flag (Task 22b).
     gc_saw_program_end = false; // clear flag for truncated file checking
+    log_info("Run file opened");  // Used by OLED for elapsed time
 
     // Clear RC servo calibration state when starting a file
     clearRcServoCalibration();
@@ -38,6 +63,10 @@ InputFile::InputFile(const char* defaultFs, const char* path, WebUI::Authenticat
         config->_oled->clear_m0_comment();      // Clear M0
     }
     gc_clear_m0_comment();  // Clear pending M0 comment
+    // No J3 here (spec 5.1): JobLaunch::execute makes the identity-bearing
+    // onFileOpened(_job) after the constructor, and the launcher calls
+    // startJob() only once that succeeded. A display-only instance makes no
+    // JobRec call.
 }
 /*
   Read a line from the file
@@ -66,13 +95,16 @@ float InputFile::percent_complete() {
 
 void InputFile::ack(Error status) {
     if (status != Error::Ok) {
-        log_error(static_cast<int>(status) << " (" << errorString(status) << ") in " << path()
+        log_error(static_cast<int>(status) << " (" << errorString(status) << ") in " << pathCStr()
                   << " at line " << getLineNumber());
         if (status != Error::GcodeUnsupportedCommand) {
             // Do not stop on unsupported commands because most senders do not
             // Stop the file job on other errors
             _hadError = true;
-            _notifyf("File job error", "Error:%d in %s at line: %d", status, path().c_str(),
+            if (JobLaunch::mayEmit(_job)) {
+                JobRec::instance().onLineError((int32_t)status, (int32_t)getLineNumber());  // d3 J7
+            }
+            _notifyf("File job error", "Error:%d in %s at line: %d", status, pathCStr(),
                      getLineNumber());
             config->_oled->_menu->set_last_file_succeeded(false);
             config->_oled->_menu->set_last_file_error(false);
@@ -94,12 +126,18 @@ Channel* InputFile::pollLine(char* line) {
     switch (auto err = readLine(line, Channel::maxLine)) {
         case Error::Ok: {
             std::ostringstream s;
-            s << "SD:" << std::fixed << std::setprecision(2) << percent_complete() << "," << path().c_str();
+            s << "SD:" << std::fixed << std::setprecision(2) << percent_complete() << "," << pathCStr();
             _progress = s.str();
+            if (JobLaunch::mayEmit(_job)) {
+                JobRec::instance().noteProgress((int32_t)(percent_complete() * 10.0f), (int32_t)getLineNumber());  // d3 plan decision 14
+            }
         }
             return &allChannels;
         case Error::Eof: {
             FileEndOutcome outcome = evaluate_file_end(gc_saw_program_end, _ended_midline);
+            if (JobLaunch::mayEmit(_job)) {
+                JobRec::instance().onFileEnd(gc_saw_program_end, _ended_midline);  // d3 J9-J11
+            }
 
             _hadError = outcome.had_error;
             _progress = "";
@@ -109,11 +147,11 @@ Channel* InputFile::pollLine(char* line) {
                 // was routed here and not executed. Non-fatal, but a trailing
                 // command may have been dropped, so it is not marked done.
                 log_warn("File ended without end-of-program marker; last line incomplete in "
-                         << path());
-                _notifyf("File job error", "Unexpected file end in %s", path().c_str());
+                         << pathCStr());
+                _notifyf("File job error", "Unexpected file end in %s", pathCStr());
             } else {
-                _notifyf("File job done", "%s file job succeeded", path().c_str());
-                log_msg(path() << " file job succeeded");
+                _notifyf("File job done", "%s file job succeeded", pathCStr());
+                log_msg(pathCStr() << " file job succeeded");
                 uint32_t heap_free = ESP.getFreeHeap();
                 float    heap_kb   = heap_free / 1024.0;
 #ifdef DEBUG_STACK_USAGE
@@ -164,35 +202,45 @@ Channel* InputFile::pollLine(char* line) {
             allChannels.kill(this);
             return nullptr;
         }
-        default: {
-            _hadError = true;
-            _progress = "";
-            log_error(static_cast<int>(err) << " (" << errorString(err) << ") in " << path() << " at line " << getLineNumber());
-            uint32_t heap_free = ESP.getFreeHeap();
-            float heap_kb = heap_free / 1024.0;
+        default:
+            failRead(err);
+            return nullptr;
+    }
+}
+
+void InputFile::failRead(Error err) {
+    // : the only read-failure path; an SD read error arrives here as FsFailedRead, never as Eof.
+    _hadError = true;
+    if (JobLaunch::mayEmit(_job)) {
+        JobRec::instance().onReadError((int32_t)err);  // d3 J8
+    }
+    _progress = "";
+    log_error(static_cast<int>(err) << " (" << errorString(err) << ") in " << pathCStr() << " at line " << getLineNumber());
+    uint32_t heap_free = ESP.getFreeHeap();
+    float heap_kb = heap_free / 1024.0;
 
 #ifdef DEBUG_STACK_USAGE
-            const uint32_t STACK_TOTAL_WORDS = 6144; // From ARDUINO_LOOP_STACK_SIZE in main.cpp
-            uint32_t stack_words = uxTaskGetStackHighWaterMark(NULL);
-            float stack_kb = (stack_words * 4) / 1024.0;
-            float stack_total_kb = (STACK_TOTAL_WORDS * 4) / 1024.0;
-            uint32_t stack_used_pct = ((STACK_TOTAL_WORDS - stack_words) * 100) / STACK_TOTAL_WORDS;
-            log_info("File failed - Stack: " << stack_kb << " kB free / " << stack_total_kb << " kB total (" << stack_used_pct << "% peak used) | Heap: " << heap_kb << " kB free");
+    const uint32_t STACK_TOTAL_WORDS = 6144; // From ARDUINO_LOOP_STACK_SIZE in main.cpp
+    uint32_t stack_words = uxTaskGetStackHighWaterMark(NULL);
+    float stack_kb = (stack_words * 4) / 1024.0;
+    float stack_total_kb = (STACK_TOTAL_WORDS * 4) / 1024.0;
+    uint32_t stack_used_pct = ((STACK_TOTAL_WORDS - stack_words) * 100) / STACK_TOTAL_WORDS;
+    log_info("File failed - Stack: " << stack_kb << " kB free / " << stack_total_kb << " kB total (" << stack_used_pct << "% peak used) | Heap: " << heap_kb << " kB free");
 #else
-            log_info("File failed - Heap: " << heap_kb << " kB free");
+    log_info("File failed - Heap: " << heap_kb << " kB free");
 #endif
-            config->_oled->_menu->set_completed_file(path().c_str());
-            config->_oled->_menu->set_last_file_succeeded(false);
-            config->_oled->_menu->set_last_file_error(false);
-            allChannels.kill(this);
-            return nullptr;
-        }
-    }
+    config->_oled->_menu->set_completed_file(pathCStr());
+    config->_oled->_menu->set_last_file_succeeded(false);
+    config->_oled->_menu->set_last_file_error(false);
+    allChannels.kill(this);
 }
 
 void InputFile::stopJob() {
     //Report print stopped
     _hadError = true;
+    if (JobLaunch::mayEmit(_job)) {
+        JobRec::instance().onStopJob();  // d3 J16-J18
+    }
     _notifyf("File print canceled", "Reset during file job at line: %d", getLineNumber());
     log_info("Reset during file job at line: " << getLineNumber());
     uint32_t heap_free = ESP.getFreeHeap();
@@ -208,7 +256,7 @@ void InputFile::stopJob() {
 #else
     log_info("File stopped - Heap: " << heap_kb << " kB free");
 #endif
-    config->_oled->_menu->set_completed_file(path().c_str());
+    config->_oled->_menu->set_completed_file(pathCStr());
     config->_oled->_menu->set_last_file_succeeded(false);
     config->_oled->_menu->set_last_file_error(false);
     // (Bantam) A cancelled/aborted plot must re-home before the next run; the
@@ -227,6 +275,29 @@ void InputFile::stopJob() {
 }
 
 InputFile::~InputFile() {
+    if (_abandoned) {
+        // A launch that failed after J3 (protocol_execute_job_file's catch,
+        // PR3 review fix 3), usually out of memory. Nothing here allocates or
+        // throws: set_file_job_running(false) only folds the elapsed time,
+        // close() is an fclose, and onFileClosed is a JobRec critical section.
+        // The job never ran a line, so there is no post-run menu, position
+        // sync or comment state to restore.
+        if (_started && config && config->_oled) {
+            config->_oled->set_file_job_running(false);
+        }
+        close();
+        if (JobLaunch::mayEmit(_job)) {
+            JobRec::instance().onFileClosed(_job);
+        }
+        return;
+    }
+    if (!_started) {
+        // A job file execute discarded before it started (F11, stale launch):
+        // it never ran, so it closes with no job, OLED, log or position side
+        // effects, and makes no JobRec call (its open began no teardown).
+        close();
+        return;
+    }
     log_info("Run file closed");  // Used by OLED for elapsed time
     
     // Clear comments when closing file
@@ -261,4 +332,14 @@ InputFile::~InputFile() {
     // Sync position from motor steps, then normalize rotary axes
     gc_sync_position();
     gc_reset_winding_offsets();
+
+    // The end of the job's teardown (spec 5.6, F10): last, after the file's
+    // own cleanup, and only once the file is closed: ~FileStream would close
+    // it only after this body returns, so an upload could otherwise reserve
+    // the card while the job's FILE* is still open.
+    // A no-op unless this instance's open began the teardown.
+    close();
+    if (JobLaunch::mayEmit(_job)) {
+        JobRec::instance().onFileClosed(_job);
+    }
 }

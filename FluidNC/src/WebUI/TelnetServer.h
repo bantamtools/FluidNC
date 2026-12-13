@@ -7,6 +7,7 @@
 #include "../Channel.h"
 #include <queue>
 #include <mutex>
+#include <vector>
 
 #ifdef ENABLE_WIFI
 
@@ -18,7 +19,8 @@ class TelnetClient;
 
 namespace WebUI {
     class TelnetServer {
-        static const int DEFAULT_TELNET_STATE      = 1;
+        // Telnet is off by default. Turn it on over USB with $Telnet/Enable=ON and a restart.
+        static const int DEFAULT_TELNET_STATE      = 0;
         static const int DEFAULT_TELNETSERVER_PORT = 23;
 
         static const int MAX_TELNET_PORT = 65001;
@@ -46,12 +48,21 @@ namespace WebUI {
         ~TelnetServer();
 
     private:
+        void reapDisconnected();
+
+        // Every client accepted and not yet killed, so a switch to enforcing
+        // can close the live ones. Touched only by handle() (wifi task).
+        std::vector<TelnetClient*> _live;
+
         bool        _setupdone  = false;
         WiFiServer* _wifiServer = nullptr;
         uint16_t    _port       = 0;
     };
 
     extern TelnetServer telnetServer;
+
+    // Once at boot after settings load; see TelnetMigration.h.
+    void migrateTelnetAtBoot();
 }
 
 #endif

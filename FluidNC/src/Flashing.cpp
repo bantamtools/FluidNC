@@ -61,7 +61,7 @@ namespace Flashing {
         }
 
         if (Update.isRunning()) {
-            // Another update (a web upload) owns the Updater. Don't abort it from here:
+            // Another update owns the Updater. Don't abort it from here:
             // it runs in another task and abort() frees buffers it may be using.
             log_warn("Firmware update: another update is in progress");
             fclose(file);

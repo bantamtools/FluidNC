@@ -27,6 +27,11 @@ static Error hashFile(const std::filesystem::path& ipath, std::string& str) {  /
         }
         mbedtls_md_finish(&ctx, shaResult);
         mbedtls_md_free(&ctx);
+        if (inFile.readFailed()) {
+            // A removed card or a read error: never a hash of a truncated file.
+            log_debug("Cannot read file " << ipath);
+            return Error::FsFailedRead;
+        }
     } catch (const Error err) {
         log_debug("Cannot hash file " << ipath);
         return Error::FsFailedOpenFile;

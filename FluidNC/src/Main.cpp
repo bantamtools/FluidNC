@@ -31,6 +31,11 @@
 #    include "Ultrasonic.h"
 #    include "OLED.h"
 #    include "WifiSetupFile.h"
+#    include "Pairing/PairingService.h"
+#    ifdef ENABLE_WIFI
+#        include "WebUI/WSChannel.h"  // WSChannels::noteAuthChange
+#        include "WebUI/ApiV2.h"      // ApiV2::installIssuerCheck
+#    endif
 #    include <cstring>   // strcmp, strlen
 #    include <cctype>    // isalpha, isdigit, tolower
 #    include <freertos/task.h>  // uxTaskGetStackHighWaterMark
@@ -174,6 +179,9 @@ void setup() {
 
         // Load settings from non-volatile storage
         settings_init();  // requires config
+#    ifdef ENABLE_WIFI
+        WebUI::migrateTelnetAtBoot();  // before any radio starts
+#    endif
 
         log_info("Bantam Tools Serama Firmware v" << git_info);
         log_info("Compiled with ESP32 SDK:" << esp_get_idf_version());
@@ -329,6 +337,22 @@ void setup() {
     log_reset_reason();
 #endif
     log_startup_resources("Pre-radio");
+
+    // Pairing state loads before any listener: Bluetooth, and the HTTP,
+    // WebSocket and telnet servers that WiFi brings up below. Unconditional,
+    // so it also runs with Wi-Fi off. Needs settings (Sta/SSID) loaded.
+    Pairing::service().begin();
+#    ifdef ENABLE_WIFI
+    // Spec 4.7. Registered here: after begin() (the store is loaded) and
+    // before the Wi-Fi bring-up below and start_polling (protocol_main_loop),
+    // so no transaction ($Pair/* and the OLED run on the protocol/poller task) and no
+    // socket can exist yet. The listener runs under the Service's writer lock
+    // on the transaction's task, so it only raises a flag; the wifi task
+    // closes the sockets (WSChannels::serviceAuthChange). Telnet reads
+    // enforcing() itself on every poll and needs no listener.
+    Pairing::service().onAuthChange([] { WebUI::WSChannels::noteAuthChange(); });
+    WebUI::ApiV2::installIssuerCheck();
+#    endif
 
     // Try Bluetooth first so its memory can be released if it is disabled
     if (!WebUI::bt_config.begin()) {

@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <new>
 
 class Channel;
 
@@ -40,7 +42,8 @@ public:
 
 private:
     Channel&     _channel;
-    std::string* _line;
+    std::string* _line;               // null when it could not be allocated: nothing is sent
+    bool         _truncated = false;  // an append ran out of memory (LogLine.h)
 };
 
 extern bool atMsgLevel(MsgLevel level);
@@ -48,24 +51,42 @@ extern bool atMsgLevel(MsgLevel level);
 // clang-format off
 
 // Note: these '{'..'}' scopes are here for a reason: the destructor should flush.
+//
+// Out of memory (, F6): LogStream itself never throws (LogLine.h), but the
+// expression x is evaluated in the caller's code, and an operand that builds a
+// std::string (a path(), a to_string) can throw std::bad_alloc before it reaches
+// the stream. LOG_CONTAIN catches that around the whole statement: the line is
+// dropped (or sent as far as it got, when the stream's destructor runs during
+// the unwind) and g_log_dropped counts it ($Heap log_drop). Only bad_alloc is
+// caught; any other exception propagates as before. log_fatal still asserts.
+//
+// The catch calls one out-of-line function, so each log site carries only its
+// try region and a short landing pad.
+inline std::atomic<uint32_t> g_log_dropped { 0 };
+
+__attribute__((noinline)) inline void log_dropped() noexcept {
+    g_log_dropped.fetch_add(1, std::memory_order_relaxed);
+}
+
+#define LOG_CONTAIN(...) try { __VA_ARGS__; } catch (const std::bad_alloc&) { log_dropped(); }
 
 // #define log_bare(prefix, x) { LogStream ss(prefix); ss << x; }
-#define log_msg(x) { LogStream ss("[MSG: "); ss << x; }
-#define log_verbose(x) if (atMsgLevel(MsgLevelVerbose)) { LogStream ss("[MSG:VRB: "); ss << x; }
-#define log_debug(x) if (atMsgLevel(MsgLevelDebug)) { LogStream ss("[MSG:DBG: "); ss << x; }
-#define log_info(x) if (atMsgLevel(MsgLevelInfo)) { LogStream ss("[MSG:INFO: "); ss << x; }
-#define log_rss(x) if (atMsgLevel(MsgLevelInfo)) { LogStream ss("[MSG:RSS: "); ss << x; }
-#define log_warn(x) if (atMsgLevel(MsgLevelWarning)) { LogStream ss("[MSG:WARN: "); ss << x; }
-#define log_error(x) if (atMsgLevel(MsgLevelError)) { LogStream ss("[MSG:ERR: "); ss << x; }
-#define log_fatal(x) { LogStream ss("[MSG:FATAL: "); ss << x;  Assert(false, "A fatal error occurred."); }
+#define log_msg(x) { LOG_CONTAIN(LogStream ss("[MSG: "); ss << x) }
+#define log_verbose(x) if (atMsgLevel(MsgLevelVerbose)) { LOG_CONTAIN(LogStream ss("[MSG:VRB: "); ss << x) }
+#define log_debug(x) if (atMsgLevel(MsgLevelDebug)) { LOG_CONTAIN(LogStream ss("[MSG:DBG: "); ss << x) }
+#define log_info(x) if (atMsgLevel(MsgLevelInfo)) { LOG_CONTAIN(LogStream ss("[MSG:INFO: "); ss << x) }
+#define log_rss(x) if (atMsgLevel(MsgLevelInfo)) { LOG_CONTAIN(LogStream ss("[MSG:RSS: "); ss << x) }
+#define log_warn(x) if (atMsgLevel(MsgLevelWarning)) { LOG_CONTAIN(LogStream ss("[MSG:WARN: "); ss << x) }
+#define log_error(x) if (atMsgLevel(MsgLevelError)) { LOG_CONTAIN(LogStream ss("[MSG:ERR: "); ss << x) }
+#define log_fatal(x) { LOG_CONTAIN(LogStream ss("[MSG:FATAL: "); ss << x) Assert(false, "A fatal error occurred."); }
 
-#define log_msg_to(out, x) { LogStream ss(out, "[MSG: "); ss << x; }
-#define log_verbose_to(out, x) if (atMsgLevel(MsgLevelVerbose)) { LogStream ss(out, "[MSG:VRB: "); ss << x; }
-#define log_debug_to(out, x) if (atMsgLevel(MsgLevelDebug)) { LogStream ss(out, "[MSG:DBG: "); ss << x; }
-#define log_info_to(out, x) if (atMsgLevel(MsgLevelInfo)) { LogStream ss(out, "[MSG:INFO: "); ss << x; }
-#define log_warn_to(out, x) if (atMsgLevel(MsgLevelWarning)) { LogStream ss(out, "[MSG:WARN: "); ss << x; }
-#define log_error_to(out, x) if (atMsgLevel(MsgLevelError)) { LogStream ss(out, "[MSG:ERR: "); ss << x; }
-#define log_fatal_to(out, x) { LogStream ss(out, "[MSG:FATAL: "); ss << x;  Assert(false, "A fatal error occurred."); }
+#define log_msg_to(out, x) { LOG_CONTAIN(LogStream ss(out, "[MSG: "); ss << x) }
+#define log_verbose_to(out, x) if (atMsgLevel(MsgLevelVerbose)) { LOG_CONTAIN(LogStream ss(out, "[MSG:VRB: "); ss << x) }
+#define log_debug_to(out, x) if (atMsgLevel(MsgLevelDebug)) { LOG_CONTAIN(LogStream ss(out, "[MSG:DBG: "); ss << x) }
+#define log_info_to(out, x) if (atMsgLevel(MsgLevelInfo)) { LOG_CONTAIN(LogStream ss(out, "[MSG:INFO: "); ss << x) }
+#define log_warn_to(out, x) if (atMsgLevel(MsgLevelWarning)) { LOG_CONTAIN(LogStream ss(out, "[MSG:WARN: "); ss << x) }
+#define log_error_to(out, x) if (atMsgLevel(MsgLevelError)) { LOG_CONTAIN(LogStream ss(out, "[MSG:ERR: "); ss << x) }
+#define log_fatal_to(out, x) { LOG_CONTAIN(LogStream ss(out, "[MSG:FATAL: "); ss << x) Assert(false, "A fatal error occurred."); }
 
 // GET_MACRO is a preprocessor trick to let log_to() behave differently
 // with 2 arguments vs 3.  The 2 argument case is super efficient
@@ -78,4 +99,4 @@ extern bool atMsgLevel(MsgLevel level);
 #define log_to(...) GET_MACRO(__VA_ARGS__, log_to3, log_to2)(__VA_ARGS__)
 
 #define log_to2(out, prefix) send_line(out, prefix)
-#define log_to3(out, prefix, x) { LogStream ss(out, prefix); ss << x; }
+#define log_to3(out, prefix, x) { LOG_CONTAIN(LogStream ss(out, prefix); ss << x) }

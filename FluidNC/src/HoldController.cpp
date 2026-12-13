@@ -16,6 +16,7 @@
 #include "Report.h"
 #include "MotionControl.h"
 #include "PauseInstruction.h"
+#include "JobRecord.h"  // d3 J12, J14
 #include "GCode.h"    // emit_pause_instruction_clear, gc_state
 #include "Limits.h"   // soft_limit
 #include "Logging.h"  // log_info
@@ -79,6 +80,21 @@ void set_hold_ports(const HoldPorts& p) { host_ports = p; }
 
 SpindleStop spindle_stop_ovr;
 
+// True while protocol_do_feedhold() runs its sync=true drain. Protocol task only.
+static bool feedhold_draining = false;
+
+// Holds feedhold_draining for one drain and clears it on every way out: the
+// normal return, the sys.abort return (reset during the drain) and a throw
+// (an AssertionFailed caught in loop(), which then keeps running). A flag left
+// set would merge every later '!' into a drain that no longer exists.
+namespace {
+    struct FeedholdDrainScope {
+        FeedholdDrainScope() { feedhold_draining = true; }
+        ~FeedholdDrainScope() { feedhold_draining = false; }
+        FeedholdDrainScope(const FeedholdDrainScope&) = delete;
+        FeedholdDrainScope& operator=(const FeedholdDrainScope&) = delete;
+    };
+}
 WifiReconnectRecord wifi_reconnect_record;
 
 void protocol_start_holding() {
@@ -102,6 +118,7 @@ void protocol_cancel_jogging() {
 void protocol_hold_complete() {
     sys.suspend.value            = 0;
     sys.suspend.bit.holdComplete = true;
+    JobRec::instance().onHoldSettled();  // d3 J12
 }
 
 void protocol_do_feedhold(void *arg) {
@@ -124,7 +141,23 @@ void protocol_do_feedhold(void *arg) {
 
     // Sync buffers before feedholding if requested
     if (sync) {
-        protocol_buffer_synchronize();  // Sync and finish all remaining buffered motions before moving on.
+        // Re-entry guard. protocol_buffer_synchronize() services the event
+        // queue, so a second sync request (a second '!', the feed_hold pin,
+        // the enter button) lands here nested inside the first drain. That
+        // request is already being honoured: merge into it instead of starting
+        // a nested drain. Unsynced holds (M0, soft limit, API
+        // v2 pause) are not affected and still decelerate at once.
+        if (feedhold_draining) {
+            log_info("Feedhold already draining");
+            return;
+        }
+        // In Hold there is nothing to drain into: the auto cycle start does
+        // not run in Hold, so a drain here would sit until a resume, then run
+        // the rest of the planner and hold again at its end.
+        if (sys.state != State::Hold) {
+            FeedholdDrainScope draining;
+            protocol_buffer_synchronize();  // Sync and finish all remaining buffered motions before moving on.
+        }
     }
 
     if (runLimitLoop) {
@@ -182,6 +215,14 @@ void protocol_do_initiate_cycle() {
     // log_debug("protocol_do_initiate_cycle " << state_name());
     // Start cycle only if queued motions exist in planner buffer and the motion is not canceled.
     sys.step_control = {};  // Restore step control to normal operation
+    // Every path out of a suspend ends here (feed hold, M0, parking restore,
+    // safety door). The job record must not stay paused once the machine has
+    // left the suspend: a held record refuses every later start, upload and
+    // file transfer. The two J14 calls in protocol_do_cycle_start report the
+    // resume earlier (before the unpark); this one is the catch-all, and it is
+    // the only J14 on the safety-door restore. A no-op unless the record is
+    // paused or awaiting the operator.
+    const bool leavingSuspend = sys.suspend.value != 0;
     plan_block_t* pb;
     if ((pb = plan_get_current_block()) && !sys.suspend.bit.motionCancel) {
         sys.suspend.value = 0;  // Break suspend state.
@@ -204,6 +245,9 @@ void protocol_do_initiate_cycle() {
         sys.suspend.value = 0;  // Break suspend state.
         sys.state         = State::Idle;
         hold_ports().wifi_resume();
+    }
+    if (leavingSuspend) {
+        JobRec::instance().onResumed();  // d3 J14 (catch-all, see above)
     }
     //  Push the resulting state edge (Run from wake_up above, or Idle).
     // Best-effort/droppable; does NOT touch g_last_emitted_token (backstop owns it).
@@ -279,6 +323,7 @@ void protocol_do_cycle_start() {
                         // cache, so a bare user feed-hold resume (no M0) emits nothing
                         // (§4.3).
                         hold_ports().emit_pause_instruction_clear();
+                        JobRec::instance().onResumed();  // d3 J14
                         sys.suspend.bit.initiateRestore = true;
                         // Force display refresh to show "Resuming..." before unpark blocks
                         hold_ports().oled_refresh();
@@ -287,6 +332,7 @@ void protocol_do_cycle_start() {
                         // Clear M0 comment when resuming
                         hold_ports().oled_clear_m0_comment();
                         hold_ports().emit_pause_instruction_clear();  //  see parking-path note above
+                        JobRec::instance().onResumed();  // d3 J14
                         protocol_do_initiate_cycle();
                     }
                 }
@@ -448,6 +494,7 @@ bool hold_cycle_stop() {
         plan_cycle_reinitialize();
         if (sys.step_control.executeHold) {
             sys.suspend.bit.holdComplete = true;
+            JobRec::instance().onHoldSettled();  // d3 J12
             // Force status report to update OLED with Hold:0 state
             hold_ports().report_realtime_status();
         } else {

@@ -2,6 +2,8 @@
 // Use of this source code is governed by a GPLv3 license that can be found in the LICENSE file.
 
 #include "Settings.h"
+#include "LocalOnlyRules.h"
+#include "Pairing/ResetRules.h"
 
 #include "Machine/MachineConfig.h"
 #include "Configuration/RuntimeSetting.h"
@@ -21,6 +23,11 @@
 #include "Protocol.h"             // LINE_BUFFER_SIZE
 #include "UartChannel.h"          // Uart0.write()
 #include "FileStream.h"           // FileStream()
+#include "FsMutate.h"             // SD mutation wrappers and the mutation reservation (spec 8.3)
+#include "UploadRefusalRules.h"  // configDumpAllowed (D3), uploadAllowed
+#include "JobRecord.h"            // hasNonTerminal ($XR refused while a job runs), UploadReservation
+#include "MediaGen.h"             // BlindHandoff: XModem pauses polling (spec 6.2)
+#include "FileStreamRules.h"      // isSdPath: only an SD target reserves the card (PD10)
 #include "xmodem.h"               // xmodemReceive(), xmodemTransmit()
 #include "OLED.h"
 #include "OledDump.h"             // oleddump::rowToHex()
@@ -42,10 +49,12 @@
 #include <Arduino.h>              // millis()
 
 #include <cstdint>
+#include "Pairing/PairCommands.h"
 #include <cstdio>
 #include <cstring>
 #include <map>
 #include <memory>
+#include <optional>
 #include <new>
 #include <filesystem>
 #include <string>
@@ -70,6 +79,32 @@ static bool auth_failed(Word* w, const char* value, WebUI::AuthenticationLevel a
         default:
             return true;
     }
+}
+
+// The one gate for the name, compatible-name and command branches of
+// do_command_or_setting: the permission check first, then the local-only rule.
+// Logs a local-only refusal to the requester. Returns true when refused.
+static bool access_refused(Word* w, bool isCommand, const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
+    if (auth_failed(w, value, auth_level)) {
+        return true;
+    }
+    if (LocalOnlyRules::refuseWrite(out.isLocal(), w->isLocalOnly(), isCommand, value != nullptr)) {
+        if (isCommand) {
+            log_error_to(out, w->getName() << " can be run only at the machine or over USB.");
+        } else {
+            log_error_to(out, w->getName() << " can be changed only at the machine or over USB.");
+        }
+        return true;
+    }
+    // Config/Filename names the file load_file opens from flash; a card path
+    // there would read the card at the next load. `value` is already URI
+    // decoded: it is the string that gets stored.
+    if (w == config_filename && value != nullptr &&
+        LocalOnlyRules::refuseConfigFilename(out.isLocal(), canonicalPath(value, localfsName).c_str())) {
+        log_error_to(out, "Card files can be read only over USB.");
+        return true;
+    }
+    return false;
 }
 
 // Replace GRBL realtime characters with the corresponding URI-style
@@ -145,33 +180,38 @@ static void show_setting(const char* name, const char* value, const char* descri
     }
 }
 
-void settings_restore(uint8_t restore_flag) {
+bool settings_restore(uint8_t restore_flag, bool channelIsLocal) {
+    bool offsetsSaved = true;
     if (restore_flag & SettingsRestore::Wifi) {
-        WebUI::wifi_config.reset_settings();
+        WebUI::wifi_config.reset_settings(channelIsLocal);
     }
 
     if (restore_flag & SettingsRestore::Defaults) {
         bool restore_startup = restore_flag & SettingsRestore::StartupLines;
-        for (Setting* s : Setting::List) {
-            if (!s->getDescription()) {
+        Pairing::ResetRules::resetWords(
+            channelIsLocal,
+            Setting::List,
+            [](Setting* s) { return !s->getDescription(); },
+            [restore_startup](Setting* s) {
                 const char* name = s->getName();
                 if (restore_startup) {                                                      // all settings get restored
                     s->setDefault();
                 } else if ((strcmp(name, "Line0") != 0) && (strcmp(name, "Line1") != 0)) {  // non startup settings get restored
                     s->setDefault();
                 }
-            }
-        }
+            });
         log_info("Settings reset done");
     }
     if (restore_flag & SettingsRestore::Parameters) {
-        for (auto idx = CoordIndex::Begin; idx < CoordIndex::End; ++idx) {
-            coords[idx]->setDefault();
-        }
+        offsetsSaved = coords_reset_all(coords, CoordIndex::End);
         coords[gc_state.modal.coord_select]->get(gc_state.coord_system);
         report_wco_counter = 0;  // force next report to include WCO
+        if (!offsetsSaved) {
+            log_error("Position offsets reset in RAM, but not all were saved to flash; a stored offset may return after a restart");
+        }
     }
     log_info("Position offsets reset done");
+    return offsetsSaved;
 }
 
 // Get settings values from non volatile storage into memory
@@ -487,7 +527,10 @@ static Error restore_settings(const char* value, WebUI::AuthenticationLevel auth
     if (it == restoreCommands.end()) {
         return Error::InvalidStatement;
     }
-    settings_restore(it->second);
+    // A coordinate default that was not persisted is reported (final fix wave A5).
+    if (!settings_restore(it->second, out.isLocal())) {
+        return Error::NvsSetFailed;
+    }
     return Error::Ok;
 }
 
@@ -637,62 +680,142 @@ static Error macros_run(const char* value, WebUI::AuthenticationLevel auth_level
     return Error::InvalidStatement;
 }
 
+// The $XR command checker (true refuses it with error 8, IdleError). XModem is
+// the only file transfer over USB, telnet or websocket; like the v1 SD upload
+// it is refused while a job runs (owner decision 2026-10-02), which includes
+// the Idle moments inside one (a job record that is not yet terminal), not
+// only a state other than Idle, Alarm or ConfigAlarm.
+static bool xmodemReceiveRefused() {
+    return !UploadRefusalRules::uploadAllowed(sys.state, JobRec::instance().hasNonTerminal());
+}
+
 static Error xmodem_receive(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
     if (!value || !*value) {
         value = "uploaded";
     }
-    FileStream* outfile;
+    // Spec 5.6, plan PD10: a transfer to the SD card reserves it before the
+    // file is opened and holds it until the file is closed and, on a failure,
+    // removed: this local is destroyed only when xmodem_receive returns, on
+    // every path (a throw included). While it is held no job is admitted. A
+    // LocalFS target takes none (xmodemReceiveRefused, PD1). Engaged only
+    // while held. The file is owned by outfile, declared after it, so on every
+    // way out, a throw included, the file is closed before the reservation is
+    // released. A small owner rather than std::unique_ptr: unique_ptr::reset's
+    // unqualified swap is ambiguous with the Arduino core's swap for
+    // FileStream* (an xtensa GCC 8 build error).
+    struct OwnedFile {
+        FileStream* f = nullptr;
+        ~OwnedFile() { close(); }
+        void close() {
+            delete f;
+            f = nullptr;
+        }
+        FileStream* operator->() const { return f; }
+    };
+    // Spec 8.3 (Task 30): the file's own mutation reservation, held from before
+    // the open until the file is closed and, on a failure, removed; declared
+    // between the two so it is released after the file is closed and before
+    // the card reservation. Its release drops the path's upload-cache entry.
+    std::optional<JobRec::UploadReservation> reservation;
+    std::optional<fsmut::WriteScope>         scope;
+    OwnedFile                                outfile;
     try {
-        outfile = new FileStream(value, "w");
+        const std::string canonical = canonicalPath(value, "");
+        if (FileStreamRules::isReservedScratchName(canonical.c_str())) {
+            delay_ms(1000);   // Delay for FluidTerm to handle command echoing
+            out.write(0x04);  // Cancel xmodem transfer with EOT
+            log_info("XModem refused: " << canonical << " names a reserved scratch file");
+            return Error::InvalidValue;  // ".part" names are firmware scratch (Task 6 fix round 1)
+        }
+        if (FileStreamRules::isSdPath(canonical.c_str())) {
+            reservation.emplace(JobRec::instance());
+            if (!reservation->held()) {
+                reservation.reset();
+                delay_ms(1000);   // Delay for FluidTerm to handle command echoing
+                out.write(0x04);  // Cancel xmodem transfer with EOT
+                log_info("XModem refused: a job or another upload holds the SD card");
+                return Error::IdleError;  // the busy refusal xmodemReceiveRefused() gives
+            }
+        }
+        scope.emplace(canonical.c_str());
+        if (!scope->ok()) {
+            delay_ms(1000);   // Delay for FluidTerm to handle command echoing
+            out.write(0x04);  // Cancel xmodem transfer with EOT
+            log_info("XModem refused: " << canonical << " is pinned for a job or reservations full");
+            return Error::IdleError;  // this site's busy refusal, as above
+        }
+        outfile.f = new FileStream(value, "w", *scope);
     } catch (...) {
         delay_ms(1000);   // Delay for FluidTerm to handle command echoing
         out.write(0x04);  // Cancel xmodem transfer with EOT
         log_info("Cannot open " << value);
         return Error::UploadFailed;
     }
-    pollingPaused = true;
-    xmodem_bytes_received = 0;
-    bool oldCr    = out.setCr(false);
+    int size;
+    {
+        // Spec 6.2 (R3-2): while polling is paused, no card-detect edge is
+        // seen, so this is a blind period. Its end belongs to the polling task
+        // (Task 22 fix round 1): this task never polls the pins itself, which
+        // would race the resumed poller and could run CardDetectPin's mount or
+        // unmount on two cores at once. Leaving the scope, on every path a throw
+        // included, first arms the handoff (detect_blind stays raised), then
+        // resumes polling; the poller's next unpaused pass polls the pins once
+        // and only then ends the blind period (Protocol.cpp polling_loop).
+        struct XmodemPause {
+            MediaGen::BlindHandoff blind;  // blindEnter() here
+            XmodemPause() { pollingPaused = true; }
+            ~XmodemPause() {
+                blind.handOff();  // before polling resumes
+                pollingPaused = false;
+            }
+        } pause;
+        xmodem_bytes_received = 0;
+        bool oldCr    = out.setCr(false);
 
-    // Activate busy screen for xmodem transfer
-    if (config && config->_oled) {
-        config->_oled->setBusy(BusyReason::FileUpload);
+        // Activate busy screen for xmodem transfer
+        if (config && config->_oled) {
+            config->_oled->setBusy(BusyReason::FileUpload);
+        }
+
+        // Quiesce the output pipeline before the byte-exact XModem transfer .
+        // A just-completed `$h` leaves a burst of broadcast log/status output that
+        // output_loop is still flushing; flushing it (and its per-broadcast OLED
+        // I2C render) concurrently with the transfer races on the shared USB channel
+        // and crashes the firmware ("crash on Studio upload"). pollingPaused above
+        // stops new autoreports; drain_messages() then waits until output_loop has
+        // emptied the queue. The fixed delay_ms(1000) alone was not enough against a
+        // homing-sized backlog.
+        drain_messages();
+        delay_ms(1000);  // Delay for FluidTerm to handle command echoing
+        size = xmodemReceive(&out, outfile.f);
+
+        // Clear busy screen
+        if (config && config->_oled) {
+            config->_oled->clearBusy(BusyReason::FileUpload);
+        }
+
+        out.setCr(oldCr);
     }
-
-    // Quiesce the output pipeline before the byte-exact XModem transfer .
-    // A just-completed `$h` leaves a burst of broadcast log/status output that
-    // output_loop is still flushing; flushing it (and its per-broadcast OLED
-    // I2C render) concurrently with the transfer races on the shared USB channel
-    // and crashes the firmware ("crash on Studio upload"). pollingPaused above
-    // stops new autoreports; drain_messages() then waits until output_loop has
-    // emptied the queue. The fixed delay_ms(1000) alone was not enough against a
-    // homing-sized backlog.
-    drain_messages();
-    delay_ms(1000);  // Delay for FluidTerm to handle command echoing
-    int size = xmodemReceive(&out, outfile);
-
-    // Clear busy screen
-    if (config && config->_oled) {
-        config->_oled->clearBusy(BusyReason::FileUpload);
-    }
-
-    out.setCr(oldCr);
-    pollingPaused = false;
     if (size >= 0) {
         log_info("Received " << size << " bytes to file " << outfile->path());
     } else {
         log_info("Reception failed or was canceled");
     }
     std::filesystem::path fname = outfile->fpath();
-    delete outfile;
+    outfile.close();
 
     if (size < 0) {
         // Upload failed (wire error, cancel, or SD write failure): remove the
         // partial/corrupt file so it cannot be listed, run, or flagged
         // "recent". A truncated on-SD copy reported as a good upload was the
         // err-26 "no axis words" root cause .
+        // Under the transfer's own reservation: never refused (spec 8.3).
         std::error_code ec;
-        std::filesystem::remove(fname, ec);
+        if (scope->covers(fname)) {
+            scope->remove(ec);
+        } else {
+            fsmut::remove(fname, ec);
+        }
         return Error::UploadFailed;
     }
 
@@ -722,6 +845,11 @@ static Error xmodem_send(const char* value, WebUI::AuthenticationLevel auth_leve
     if (!value || !*value) {
         value = "config.yaml";
     }
+    // Before any open; "" is FileStream's default file system.
+    if (LocalOnlyRules::refuseCardRead(out.isLocal(), canonicalPath(value, "").c_str())) {
+        log_error_to(out, "Card files can be read only over USB.");
+        return Error::AuthenticationFailed;
+    }
     FileStream* infile;
     try {
         infile = new FileStream(value, "r");
@@ -743,14 +871,31 @@ static Error xmodem_send(const char* value, WebUI::AuthenticationLevel auth_leve
 }
 
 static Error dump_config(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
-    Channel* ss;
+    // $CD=<file> writes a file (LittleFS unless /sd/): refused outside
+    // Idle/Alarm (NVS gating design 2026-10-01, D3), so a job file line never
+    // writes flash mid-cycle. $CD alone prints and runs in any state.
+    if (!UploadRefusalRules::configDumpAllowed(value != nullptr, sys.state)) {
+        return Error::IdleError;
+    }
+    if (value && FileStreamRules::isReservedScratchName(canonicalPath(value, "").c_str())) {
+        return Error::InvalidValue;  // ".part" names are firmware scratch (Task 6 fix round 1)
+    }
+    std::optional<fsmut::WriteScope> scope;  // declared first: released after the file is deleted
+    Channel*                         ss;
     if (value) {
         // Use a file on the local file system unless there is an explicit prefix like /sd/
         std::error_code ec;
 
+        // Spec 8.3 (Task 30): the written file is reserved until it is closed
+        // (scope outlives `delete ss` below); its release drops the cache entry.
+        scope.emplace(canonicalPath(value, "").c_str());
+        if (!scope->ok()) {
+            log_to(out, "Busy");  // the file is pinned for a job or reservations are full
+            return Error::AnotherInterfaceBusy;
+        }
         try {
             //            ss = new FileStream(std::string(value), "", "w");
-            ss = new FileStream(value, "w", "");
+            ss = new FileStream(value, "w", *scope, "");
         } catch (Error err) { return err; }
     } else {
         ss = &out;
@@ -906,15 +1051,20 @@ static int taskStackFree(TaskHandle_t h) {
 // $Heap output. The first line keeps its original text and field order so the
 // bench parsers (regex "Heap free: (\d+) min: (\d+)") keep working; fields are
 // only appended to it:
-//   Heap free: <bytes> min: <bytes> maxblk: <bytes>
+//   Heap free: <bytes> min: <bytes> maxblk: <bytes> http_oom: <n> log_drop: <n>
 //     maxblk = largest free internal 8-bit block (what one allocation can get)
+//     http_oom = HTTP requests dropped, or uploads failed, on a caught
+//     out-of-memory since boot 
+//     log_drop = log lines dropped because building one ran out of memory
+//     (Logging.h LOG_CONTAIN,  F6)
 //   Stack free: loop=<b> poller=<b> fnc_wifi=<b> output=<b>
 //     each a task's stack high-water mark in bytes, -1 = task not found.
 //     loop is the Arduino loopTask (it runs protocol_main_loop).
 // Read-only and cheap: two heap queries and a handful of task-list lookups.
 static Error showHeap(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
     log_info("Heap free: " << xPortGetFreeHeapSize() << " min: " << heapLowWater
-                           << " maxblk: " << static_cast<unsigned int>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
+                           << " maxblk: " << static_cast<unsigned int>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT))
+                           << " http_oom: " << g_http_oom << " log_drop: " << g_log_dropped.load());
     log_info("Stack free: loop=" << taskStackFree(xTaskGetHandle("loopTask")) << " poller=" << taskStackFree(pollingTask)
                                  << " fnc_wifi=" << taskStackFree(wifiTask) << " output=" << taskStackFree(xTaskGetHandle("output")));
     return Error::Ok;
@@ -928,8 +1078,10 @@ static Error showHeap(const char* value, WebUI::AuthenticationLevel auth_level, 
 void make_user_commands() {
     new UserCommand("GD", "GPIO/Dump", showGPIOs, anyState);
 
+    Pairing::registerCommands();
+
     new UserCommand("CI", "Channel/Info", showChannelInfo, anyState);
-    new UserCommand("XR", "Xmodem/Receive", xmodem_receive, notIdleOrAlarm);
+    new UserCommand("XR", "Xmodem/Receive", xmodem_receive, xmodemReceiveRefused);
     new UserCommand("XS", "Xmodem/Send", xmodem_send, notIdleOrAlarm);
     new UserCommand("CD", "Config/Dump", dump_config, anyState);
     new UserCommand("", "Help", show_help, anyState);
@@ -947,7 +1099,9 @@ void make_user_commands() {
     new UserCommand("G", "GCode/Modes", report_gcode, anyState);
     new UserCommand("C", "GCode/Check", toggle_check_mode, anyState);
     new UserCommand("X", "Alarm/Disable", disable_alarm_lock, anyState);
-    new UserCommand("NVX", "Settings/Erase", Setting::eraseNVS, notIdleOrAlarm, WA);
+    // Local-only: the shared refusal (access_refused) gives the same text and
+    // AuthenticationFailed; eraseNVS keeps its own check behind it.
+    (new UserCommand("NVX", "Settings/Erase", Setting::eraseNVS, notIdleOrAlarm, WA))->setLocalOnly();
     new UserCommand("V", "Settings/Stats", Setting::report_nvs_stats, notIdleOrAlarm);
     new UserCommand("#", "GCode/Offsets", report_ngc, notIdleOrAlarm);
     new UserCommand("H", "Home", home_all, notIdleOrAlarm);
@@ -1071,11 +1225,17 @@ Error do_command_or_setting(const char* key, char* value, WebUI::AuthenticationL
     // value if one is given, otherwise display the current value
     for (Setting* s : Setting::List) {
         if (strcasecmp(s->getName(), key) == 0) {
-            if (auth_failed(s, value, auth_level)) {
+            // One decode feeds both the guard and the set, so the guard sees
+            // exactly the string that is stored.
+            std::string decoded;
+            if (value) {
+                decoded = uriDecode(value);
+            }
+            if (access_refused(s, false, value ? decoded.c_str() : nullptr, auth_level, out)) {
                 return Error::AuthenticationFailed;
             }
             if (value) {
-                return s->setStringValue(uriDecode(value));
+                return s->setStringValue(&decoded[0]);
             } else {
                 show_setting(s->getName(), s->getStringValue(), NULL, out);
                 return Error::Ok;
@@ -1087,11 +1247,17 @@ Error do_command_or_setting(const char* key, char* value, WebUI::AuthenticationL
     // value if one is given, otherwise display the current value in compatible mode
     for (Setting* s : Setting::List) {
         if (s->getGrblName() && strcasecmp(s->getGrblName(), key) == 0) {
-            if (auth_failed(s, value, auth_level)) {
+            // One decode feeds both the guard and the set, so the guard sees
+            // exactly the string that is stored.
+            std::string decoded;
+            if (value) {
+                decoded = uriDecode(value);
+            }
+            if (access_refused(s, false, value ? decoded.c_str() : nullptr, auth_level, out)) {
                 return Error::AuthenticationFailed;
             }
             if (value) {
-                return s->setStringValue(uriDecode(value));
+                return s->setStringValue(&decoded[0]);
             } else {
                 show_setting(s->getGrblName(), s->getCompatibleValue(), NULL, out);
                 return Error::Ok;
@@ -1103,7 +1269,7 @@ Error do_command_or_setting(const char* key, char* value, WebUI::AuthenticationL
     // or display solely based on the presence of a value.
     for (Command* cp : Command::List) {
         if ((strcasecmp(cp->getName(), key) == 0) || (cp->getGrblName() && strcasecmp(cp->getGrblName(), key) == 0)) {
-            if (auth_failed(cp, value, auth_level)) {
+            if (access_refused(cp, true, value, auth_level, out)) {
                 return Error::AuthenticationFailed;
             }
             return cp->action(value, auth_level, out);

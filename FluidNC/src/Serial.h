@@ -12,6 +12,7 @@
 #include <vector>
 #include <stdint.h>
 #include "Channel.h"
+#include "KillList.h"
 #include <freertos/FreeRTOS.h>  // TickType_T
 #include <freertos/queue.h>
 #include <mutex>
@@ -80,8 +81,10 @@ Channel* pollChannels(char* line = nullptr);
 class AllChannels : public Channel {
     std::vector<Channel*> _channelq;
 
-    Channel*     _lastChannel = nullptr;
-    xQueueHandle _killQueue;
+    Channel* _lastChannel = nullptr;
+    // (Task 22b) Channels awaiting deletion. Unbounded and lock-free, so a
+    // kill() whose setKilled() latched is never lost (see KillList.h).
+    KillList<Channel> _killList;
 
     static std::mutex _mutex;
 
@@ -96,13 +99,10 @@ class AllChannels : public Channel {
     void                  releaseSnapshot();
 
 public:
-    // Kill-queue depth must cover the worst-case number of channels that can
-    // be queued for deletion between two poll cycles -- multiple WebSocket
-    // clients, a telnet client, an InputFile, and others can all call kill()
-    // in rapid succession.  xQueueSend() uses a zero timeout and its return
-    // value is ignored, so an overflow silently drops the kill and leaves the
-    // channel registered with a potentially dangling underlying transport.
-    AllChannels() : Channel("all") { _killQueue = xQueueCreate(16, sizeof(Channel*)); }
+    // kill() queues a channel for deletion by the poller's next pollLine().
+    // Never blocks, never allocates and never drops the channel (KillList.h);
+    // idempotent through Channel::setKilled().
+    AllChannels() : Channel("all") {}
 
     void kill(Channel* channel);
 

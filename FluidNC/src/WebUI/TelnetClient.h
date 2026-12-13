@@ -37,8 +37,13 @@ namespace WebUI {
         // holds several chunks; telnet is a byte stream so records need no framing.
         TxRing<512> _tx;
 
+        // Disconnected, or the machine enforces (telnet has no bound client).
+        bool inputStopped() const;
+
     public:
         TelnetClient(WiFiClient* wifiClient);
+
+        Channel* pollLine(char* line) override;
 
         int    rx_buffer_available() override;
         size_t write(uint8_t data) override;
@@ -52,6 +57,11 @@ namespace WebUI {
         bool drainTx(uint8_t* buf, size_t cap, bool& committedAny) override;
 
         void closeOnDisconnect();
+        // Pairing (spec 4.6): queue this client for teardown whether or not
+        // its socket is still connected. The same CAS as closeOnDisconnect, so
+        // it is queued exactly once; TelnetServer::handle then kills it, and
+        // the destructor's WiFiClient::stop() closes the socket.
+        void closeNow();
 
         uint32_t txDropped() const { return _tx.dropped(); }
 

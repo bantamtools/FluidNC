@@ -52,11 +52,19 @@ namespace WebUI {
         static uint16_t port() { return _port; }
         static size_t   getUploadBytesReceived() { return _uploadBytesReceived; }
         static size_t   getUploadTotalSize() { return _uploadTotalSize; }
-        static void     uploadStop();  // Public: also called from OLED busy screen cancel
+        static void     uploadStop();  // Public, but only the web server and ApiV2 call it (on wifi_task)
+        // Ends the upload's write scope (PR 4 gate, R1). commit: release the
+        // reservation without invalidating the path, for a v2 upload whose cache
+        // entry was just inserted under it; otherwise invalidate, then release.
+        // A no-op when no scope is held. Allocates nothing, never throws: it runs
+        // from ApiV2's resetUpload (destructors and the out-of-memory recovery).
+        static void     endUploadScope(bool commit) noexcept;
 
         ~Web_Server();
 
     private:
+        friend class ApiV2;                                   // d3 plan decision 7: v2 upload reuses the statics below
+        static void (*_v2ErrorSink)(int code, const char* st);  // d3: when set, pushError reports here only (ApiV2.cpp)
         static bool              _setupdone;
         static WebServer*        _webserver;
         static WebSocketsServer* _socket_server;
@@ -65,8 +73,8 @@ namespace WebUI {
         static FileStream*       _uploadFile;
         static size_t            _uploadBytesReceived;
         static size_t            _uploadTotalSize;
+        static uint32_t          _uploadGenAtOpen;  // MediaGen::current() when _uploadFile was opened (spec 6.2, 8.1)
 
-        static const char* getContentType(const char* filename);
 
         static AuthenticationLevel is_authenticated();
 #    ifdef ENABLE_AUTHENTICATION
@@ -88,17 +96,13 @@ namespace WebUI {
         static void handle_web_command() { _handle_web_command(false); }
         static void handle_web_command_silent() { _handle_web_command(true); }
         static void handle_Websocket_Event(uint8_t num, uint8_t type, uint8_t* payload, size_t length);
-        static void handleReloadBlocked();
-        static void handleFeedholdReload();
         static void LocalFSFileupload();
         static void handleFileList();
         static void handle_sdmenu();
-        static void handleUpdate();
-        static void WebUpdateUpload();
+        static void handleUpdateRefused();
+        static void discardUpload();
 
-        static bool myStreamFile(const char* path, bool download = false);
-
-        static void pushError(int code, const char* st, bool web_error = 500, uint16_t timeout = 1000);
+        static void pushError(int code, const char* st, int web_error = 500, uint16_t timeout = 1000);  // web_error: an HTTP status, or 0 for none
 
         static void cancelUpload();
         static void handleFileOps(const char* mountpoint);
@@ -106,8 +110,24 @@ namespace WebUI {
         static void fileUpload(const char* fs);
         static void SDFileUpload();
         static void uploadStart(const char* filename, size_t filesize, const char* fs);
+        static void uploadStartOrThrow(const char* filename, size_t filesize, const char* fs);
+        static void recoverFromOutOfMemory();
+        static void recoverFromRequestFault();
+        static void dropRequest(const char* warning);  // warning: a string literal (queued without copying)
+        static void sweepAfterRequest();
+        static void parkUploadFile();
+        static bool removeParkedUpload();
         static void uploadWrite(uint8_t* buffer, size_t length);
         static void uploadEnd(size_t filesize);
+        // false when closeChecked() failed (spec 8.1). keepScope (the v2 upload):
+        // on success the write scope stays held for the cache publication, which
+        // ends it with endUploadScope(true); on failure it is released here as before.
+        static bool uploadEndChecked(size_t filesize, bool keepScope = false);
+        static void removeFailedUploadFile(const std::filesystem::path& filepath);
+        static bool commitUploadPart(std::string& pathname);
+        // The last upload start was refused as busy (409): a job holds the card or
+        // pins the target file (spec 5.6, 8.3). For ApiV2's busy reply.
+        static bool uploadRefusedBusy();
         static void uploadCheck();
 
         static void sendFSError(Error err);
@@ -117,10 +137,6 @@ namespace WebUI {
         static void sendAuth(const char* status, const char* level, const char* user);
         static void sendAuthFailed();
         static void sendStatus(int code, const char* str);
-
-        static void sendWithOurAddress(const char* s, int code);
-        static void sendCaptivePortal();
-        static void send404Page();
 
         static int getPageid();
     };

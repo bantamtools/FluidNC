@@ -87,4 +87,11 @@ bool completion_marking_enabled();
 // and must check for the nullptr abort before stashing or homing.
 const char* resolve_with_strip(const char* path, std::string& storage);
 
+// : a start that resolve_with_strip prepared was then refused (a job already
+// admitted, an upload holding the card, the file reserved, out of memory). Put the
+// mark back so a file that plotted successfully does not read as unplotted. `storage`
+// is the one resolve_with_strip filled: empty means nothing was stripped and nothing
+// is done. Best effort: a failed rename leaves the file unmarked, as before. Never throws.
+void restore_after_refused_start(const std::string& storage);
+
 }  // namespace CompletionMark

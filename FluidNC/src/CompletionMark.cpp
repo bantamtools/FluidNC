@@ -9,7 +9,9 @@
 #include <string>
 
 #include "FluidPath.h"
+#include "FsMutate.h"
 #include "Logging.h"
+#include "Driver/localfs.h"         // canonicalPath
 #include "Machine/MachineConfig.h"  // config->_oled->_menu for menu state sync
 #include "Menu.h"
 #include "OLED.h"
@@ -83,16 +85,24 @@ std::string compute_unmarked_path(const char* path) {
 
 namespace {
 
+// CompletionMark works on the already-mounted volume through canonical
+// paths, not FluidPath: it never mounts, and a card that is not mounted
+// fails the stat or the rename with an error code, which skips the mark.
+std::string sd_canonical(const char* path) {
+    return canonicalPath(path, "sd");
+}
+
 // True if `path` (relative to the SD mount) exists on disk. Swallows
 // mount/IO errors as "absent" so resolution degrades to a normal
 // not-found rather than throwing.
 bool sd_path_exists(const char* path) {
+    // The catch is for out of memory while building the path: an exception
+    // that escaped here would end in abort() (end of file runs on the poller).
     try {
-        FluidPath p { path, "sd" };
-        return std::filesystem::exists(p);
-    } catch (const std::exception&) {
-        return false;
-    } catch (const Error) {
+        std::string     p = sd_canonical(path);
+        std::error_code ec;
+        return std::filesystem::exists(p, ec) && !ec;
+    } catch (...) {
         return false;
     }
 }
@@ -107,27 +117,55 @@ bool sd_path_exists(const char* path) {
 // `destRemoved` reports whether the destination was deleted from disk. On a
 // failure after the remove, the caller uses it to drop the now-absent dest
 // entry from the menu so the menu still matches disk.
+Error rename_with_clobber_unguarded(const char* src, const char* dest, bool& destRemoved);
+
+// Nothing may throw out of here: the callers (end of file on the poller, a menu
+// or serial start) have no handler, and an escaped exception ends in abort().
+// The filesystem calls below report through error codes; what can still throw
+// is an allocation (the path strings, the mutation claim). destRemoved keeps
+// whatever the body set before the throw, so the caller's menu still matches
+// the disk.
 Error rename_with_clobber(const char* src, const char* dest, bool& destRemoved) {
     destRemoved = false;
     try {
-        FluidPath srcPath { src, "sd" };
-        FluidPath dstPath { dest, "sd" };
-        if (std::filesystem::exists(dstPath)) {
-            log_info("CompletionMark: clobbering existing " << dest);
-            std::filesystem::remove(dstPath);
-            destRemoved = true;
-        }
-        std::filesystem::rename(srcPath, dstPath);
-        return Error::Ok;
-    } catch (const std::exception& e) {
-        log_warn("CompletionMark: rename " << src << " -> " << dest
-                 << " failed: " << e.what());
-        return Error::FsFailedRenameFile;
-    } catch (const Error err) {
-        log_warn("CompletionMark: rename " << src << " -> " << dest
-                 << " failed (Error " << static_cast<int>(err) << ")");
+        return rename_with_clobber_unguarded(src, dest, destRemoved);
+    } catch (...) {
         return Error::FsFailedRenameFile;
     }
+}
+
+Error rename_with_clobber_unguarded(const char* src, const char* dest, bool& destRemoved) {
+    std::string srcPath = sd_canonical(src);
+    std::string dstPath = sd_canonical(dest);
+
+    std::error_code ec;
+    if (std::filesystem::exists(dstPath, ec)) {
+        log_info("CompletionMark: clobbering existing " << dest);
+        fsmut::remove(dstPath, ec);
+        if (fsmut::refused(ec)) {
+            // Spec 8.3: a job is admitted to this file (its pin). Skip; nothing changed.
+            log_warn("CompletionMark: " << dest << " is pinned for a job or reservations full; skipped");
+            return Error::FsFailedRenameFile;
+        }
+        if (ec) {
+            log_warn("CompletionMark: remove " << dest << " failed: " << ec.message());
+            return Error::FsFailedRenameFile;
+        }
+        destRemoved = true;
+    }
+    fsmut::rename(srcPath, dstPath, ec);
+    if (fsmut::refused(ec)) {
+        // Spec 8.3: an endpoint is pinned for a job, or reservations are full. For an API start's unmark
+        // (resolve_with_strip after apiAccept) that is the start's own pin on the
+        // bare name: no exemption, the start ends as an open failure (Task 30, ruling 7).
+        log_warn("CompletionMark: rename " << src << " -> " << dest << " refused, pinned for a job or reservations full; skipped");
+        return Error::FsFailedRenameFile;
+    }
+    if (ec) {
+        log_warn("CompletionMark: rename " << src << " -> " << dest << " failed: " << ec.message());
+        return Error::FsFailedRenameFile;
+    }
+    return Error::Ok;
 }
 
 }  // namespace
@@ -300,6 +338,17 @@ const char* resolve_with_strip(const char* path, std::string& storage) {
     if (unmark_completed(marked.c_str()) != Error::Ok) return nullptr;
     storage = compute_unmarked_path(marked.c_str());
     return storage.empty() ? path : storage.c_str();
+}
+
+void restore_after_refused_start(const std::string& storage) {
+    if (storage.empty()) {
+        return;
+    }
+    try {
+        if (mark_completed(storage.c_str()) != Error::Ok) {
+            log_warn("CompletionMark: could not restore the mark on " << storage);
+        }
+    } catch (...) {}
 }
 
 }  // namespace CompletionMark

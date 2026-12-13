@@ -15,6 +15,7 @@
 #include "src/SDFiles/MenuSortConfig.h"
 #include "src/SDFiles/FsTime.h"
 #include "src/SDFiles/SDVolumeFormat.h"
+#include "src/MediaGen.h"  // spec 6.2: mounts, unmounts and scan blind periods
 
 #include <unordered_set>
 #include <filesystem>
@@ -161,8 +162,9 @@ std::error_code sd_mount(int max_files) {
         .allocation_unit_size = 64 * 1024
     };
 
-    // Bail if already mounted
+    // Bail if already mounted. Spec 6.2: a no-op mount is no transition.
     if (sd_is_mounted) {
+        MediaGen::onMountResult(true, true);
         return std::error_code(ESP_OK, std::system_category());
     }
 
@@ -173,6 +175,7 @@ std::error_code sd_mount(int max_files) {
     if (!sd_cd_pin_present) {
         sd_mount_failure = sdfiles::SDVolumeFormat::Absent;
         log_info("sd_mount: no card detected, skipping mount");
+        MediaGen::onMountResult(false, sd_is_mounted);
         return std::error_code(ESP_ERR_NOT_FOUND, std::system_category());
     }
 
@@ -202,7 +205,9 @@ std::error_code sd_mount(int max_files) {
         sd_mount_failure = probe_card_format();
         log_warn("microSD card could not be mounted: " << sdfiles::formatName(sd_mount_failure));
     }
-    
+
+    // Spec 6.2: a real mount (false -> true) bumps the media generation.
+    MediaGen::onMountResult(false, sd_is_mounted);
     return std::error_code(err, std::system_category());
 }
 
@@ -220,6 +225,7 @@ void sd_unmount() {
         if (err == ESP_OK) {
             log_info("Unmount_sd sdmmc");
             sd_is_mounted = false;
+            MediaGen::onUnmount(true);  // spec 6.2: every unmount bumps the media generation
         }
     }
 }
@@ -317,6 +323,17 @@ void sd_populate_files_menu() {
 
     log_info("Populating Files Menu");
 
+    // Spec 6.2 (R3-2): a scan can keep the polling task from seeing a
+    // card-detect edge for seconds (it runs there on a card-detect edge, and
+    // on the protocol, HTTP and RSS tasks). The upload cache is neither
+    // published nor used until the scan has ended AND a later poller pass has
+    // polled the pins (PR3 review fix 2): leaving this scope, on every path a
+    // throw included, hands the end to the poller, whose next unpaused pass
+    // runs poll_gpios() and only then ends the period (Protocol.cpp
+    // polling_loop). Ending it here instead would drop the blind flag while
+    // an edge the scan hid is still unprocessed.
+    MediaGen::BlindHandoff blind;
+
     // One lock for the whole rebuild: the arena reset + disk scan + rebuildIndex must be
     // atomic against the other core's readers. Recursive mutex -- the progress popups and
     // the trailing refresh_display() below re-enter via show_menu(). This holds the lock
@@ -359,21 +376,37 @@ void sd_populate_files_menu() {
             auto iter = std::filesystem::recursive_directory_iterator { fpath, ec };
             if (!ec) {
                 std::filesystem::recursive_directory_iterator end;
+                int unreadable_entries = 0;
                 while (iter != end) {
                     const auto& dir_entry = *iter;
+
+                    // An entry that cannot be stat'ed (a name FatFs cannot convert
+                    // reads back as "?" and stat fails with EINVAL) is left out of
+                    // the menu. The throwing is_directory() used to end the whole
+                    // scan here, so one such entry emptied the SD menu.
+                    std::error_code entryEc;
+                    const bool      isDir = dir_entry.is_directory(entryEc);
+                    if (entryEc) {
+                        if (!unreadable_entries++) {
+                            log_warn("SD scan: leaving out an entry that cannot be read (" << entryEc.message() << ")");
+                        }
+                        iter.disable_recursion_pending();
+                        ++iter;
+                        continue;
+                    }
 
                     // Skip hidden files and directories (dotfiles, and Windows system
                     // folders at the root, ) without descending into them.
                     if (sdfiles::SDScan::isHiddenPath(
                             dir_entry.path().string().c_str() + strlen(base_path))) {
-                        if (dir_entry.is_directory()) {
+                        if (isDir) {
                             iter.disable_recursion_pending();
                         }
                         ++iter;
                         continue; // Skip cond
                     }
 
-                    if (dir_entry.is_directory()) {
+                    if (isDir) {
                         std::string full_path  = dir_entry.path().string();
                         std::string short_path = full_path.substr(strlen(base_path));
                         sdfiles::SDScan::addScannedEntry(
@@ -435,8 +468,11 @@ void sd_populate_files_menu() {
                             if (file_count > 39) {
                                 char msg[55];
                                 snprintf(msg, sizeof(msg), "microSD Card:\nReading %d files...", file_count);
+                                // popup_msg requests the frame (display()); the
+                                // poller sends it (: it is the only OLED
+                                // flusher, and this scan runs on the protocol,
+                                // HTTP, RSS and polling tasks).
                                 config->_oled->popup_msg(msg, 0, true, OLED::PopupLevel::Status);
-                                config->_oled->processDisplayRefresh(); // Force display update
                             }
                         }
                     }

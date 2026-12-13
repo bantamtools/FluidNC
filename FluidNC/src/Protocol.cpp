@@ -8,9 +8,13 @@
 */
 
 #include "Protocol.h"
+#include "OutputQueueRules.h"  // the enqueue wait/drop policy (host-tested)
 #include "HoldController.h"  // the feed-hold / park / resume state machine (moved out of this file)
+#include <new>  // std::bad_alloc: a launch's pin path (PR 4 gate, R5)
 #include "Serial.h"  // ( Stage 1) allChannels.drainTxRings(), g_net_tx_dirty/g_net_tx_dropped
 #include "PendingFileRun.h"
+#include "JobRecord.h"  // d3 hooks J1-J20
+#include "ApiV2Rules.h"  // runQueuedControl: the dequeue half of an API control (spec 5.3)
 #include "HomeBeforeRun.h"   // pure home-before-run decision (unit-tested)
 #include "GCode.h"           //  emit_pause_instruction_clear / reemit_pause_instruction
 #include "CompletionMark.h"  // : strip-on-start helper
@@ -21,6 +25,8 @@
 
 #include "Flashing.h"
 #include "Logging.h"
+#include "HeapWarnLimiter.h"  //  R1e: the "Low memory" warning rate
+#include "Driver/localfs.h"  // : localfs_damaged
 #include <esp_heap_caps.h>  //  largest-free-block in the low-memory trace
 #include <atomic>           // ( SF-3) activeChannel cross-core UAF guard
 #include "Machine/MachineConfig.h"
@@ -32,18 +38,29 @@
 #include "Settings.h"       // settings_execute_startup
 #include "SettingsDefinitions.h"  // : completion_marking
 #include "Machine/LimitPin.h"
+#include "MediaGen.h"              // the XModem blind-period handoff (spec 6.2); execute's media check (spec 8.4)
+#include "FluidPath.h"             // execute's size stat (spec 8.4)
+#include "Driver/fluidnc_gpio.h"  // poll_gpios
 #include "System.h"
 #include "WebUI/RSSReader.h"
+#include "WebUI/ApiV2.h"  // noteSdMutation, the fsmut invalidate hook
+#include "FsMutate.h"     // fsmut::install
 #include "WebUI/WifiConfig.h"
 #include "SSD1306_I2C.h"  // synchronous OLED flush before reboot
 #include "SDFiles/SDFileTable.h"  // sd_table().mutex() — arena lock for the run-file path
 #include "SDFiles/SDBrowser.h"    // SDBrowser::activate
 #ifdef ENABLE_WIFI
 #    include <WiFi.h>
+#    include "WebUI/WSChannel.h"  // WSChannels::serviceAuthChange (pairing, spec 4.7)
 #endif
 #include "WifiReconnectRecord.h"
+#include "Pairing/PairMenuText.h"   // pairing menu messages
+#include "Pairing/PairingService.h"  // list/forget/forgetAll/allowOpen/resetForFactory
+#include "Pairing/FlowBook.h"        // the code flow behind "Pair new device"
+#include "Pairing/ScopedSuspend.h"   // with_poller_suspended: arena lock, then the suspension
 
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <cstring>  // strcmp
 #include <mutex>    // std::unique_lock — arena lock across activate -> path copy-out
@@ -114,16 +131,40 @@ void protocol_reset() {
     activeChannel.store(nullptr);
     activeLine[0] = '\0';
     protocol_clear_pending_file();  //  a reset cancels any queued post-homing file-run
+    // Reset before open (spec 5.5, PD9), on every reset, job or not: the cause
+    // is latched first (an alarm raised by the reset path itself, such as
+    // HomingFailReset, after protocol_do_alarm last ran), then the reset
+    // cancels an Accepted or Homing record and retires every admission handle,
+    // so a launch queued before the reset never opens a file. A homing reset
+    // ends here as cancelled (spec 7): Homing::fail(HomingFailReset) ran first,
+    // but onHomingFailed ignores that cause, so this onAlarm is J19a. onAlarm is
+    // a no-op on a record that is already terminal. onAlarm then onReset, both
+    // RAM only: neither makes a store call, so nothing waits on the suspended poller.
+    if (rtAlarm != ExecAlarm::None) {
+        JobRec::instance().onAlarm((int32_t)rtAlarm, false);  // PendingFileRun is already cleared above
+    }
+    JobRec::instance().onReset();
 
     // Do not clear rtAlarm because it might have been set during configuration
     // rtAlarm = ExecAlarm::None;
 }
 
 //  ---- deterministic post-homing file open ---------------------------
-void protocol_set_pending_file(const std::string& path) { PendingFileRun::set(path); }
+void protocol_set_pending_file(const std::string& path, const JobRec::Admission& a) { PendingFileRun::set(path, a); }
 void protocol_clear_pending_file() { PendingFileRun::clear(); }
 
-bool protocol_home_before_run_if_needed(const char* sdPath) {
+// Final review, I1: a popup on a launch path is best effort. popup_msg allocates (its
+// std::string argument is built here, inside the try), and out of memory there must
+// not unwind a launch that already holds an admission.
+static void popup_best_effort(const char* msg, int dly) noexcept {
+    try {
+        if (config->_oled) {
+            config->_oled->popup_msg(msg, dly);
+        }
+    } catch (...) {}
+}
+
+bool protocol_home_before_run_if_needed(const char* sdPath, const JobRec::Admission& a) {
     const bool homed         = config->_axes->_homed;
     const bool canHome       = config->_kinematics->canHome(0);
     const bool hasRealCycles = config->_axes->hasRealHomingCycles();
@@ -132,62 +173,203 @@ bool protocol_home_before_run_if_needed(const char* sdPath) {
         return false;  // caller opens the file immediately
     }
     log_info("Unhomed - homing before file run: " << sdPath);
-    protocol_set_pending_file(sdPath);
-    if (config->_oled) {
-        config->_oled->popup_msg("Homing before file run...", 0);
-    }
+    protocol_set_pending_file(sdPath, a);
+    popup_best_effort("Homing before file run...", 0);
+    JobRec::instance().onHomingStarted();  // d3 J2
     Machine::Homing::run_cycles(Machine::Homing::AllCycles);
+    // run_cycles can return without starting a cycle and without calling
+    // Homing::done or Homing::fail (no cycle defined for the homing axes, for
+    // one). Nothing would then run the stashed file or end its record, and a
+    // record left in Homing refuses every later start and upload on an Idle
+    // machine. If the machine is not homing and the stash is still this job's,
+    // the run ends here as a failed open. (A homing that already finished
+    // inside run_cycles has taken the stash, so this leaves it alone.)
+    if (sys.state != State::Homing && PendingFileRun::holds(a)) {
+        PendingFileRun::clearIf(a);
+        JobRec::instance().onOpenAfterHomingFailed(a);
+        log_warn("Homing did not start; file run abandoned: " << sdPath);
+        popup_best_effort("Cannot home.\nFile not run.", 3000);
+    }
     return true;
 }
 
-// Open + register an SD file. Mirrors the inline opens (slash-normalize,
-// set_completed_file, try/catch) so the post-homing path is parity-equal to
-// the immediate-open path. Returns true on success.
-static bool open_and_register_sd_file(const std::string& raw_path) {
-    if (raw_path.empty()) {
-        return false;
+// The name execute hands InputFile (leading slash added); empty for no path.
+static std::string job_open_name(const char* path) {
+    if (path == nullptr || path[0] == '\0') {
+        return std::string();
     }
-    std::string path = (raw_path[0] == '/') ? raw_path : ("/" + raw_path);
-    if (config->_oled && config->_oled->_menu) {
-        config->_oled->_menu->set_completed_file(path.c_str());
+    return (path[0] == '/') ? std::string(path) : ("/" + std::string(path));
+}
+
+std::string protocol_job_pin_path(const char* fs, const char* path) {
+    std::string full = job_open_name(path);
+    if (full.empty()) {
+        return full;  // nothing to open, nothing to pin
     }
-    try {
-        InputFile* infile = new InputFile(
-            "sd", path.c_str(), WebUI::AuthenticationLevel::LEVEL_ADMIN, allChannels);
-        allChannels.registration(infile);
-        return true;
-    } catch (const std::filesystem::filesystem_error& e) {
-        log_error("Cannot open SD file after homing: " << e.what());
+    return canonicalPath(full.c_str(), fs);  // as InputFile's FluidPath resolves it
+}
+
+JobLaunch::Result protocol_execute_job_file(const char*                fs,
+                                            const char*                path,
+                                            WebUI::AuthenticationLevel auth_level,
+                                            Channel&                   out,
+                                            const JobRec::Admission&   a,
+                                            bool                       after_homing,
+                                            Error&                     openErr) {
+    openErr = Error::Ok;
+    std::string full = job_open_name(path);
+    InputFile* infile = nullptr;
+    // Spec 8.4: what execute re-checks for an API start (execute calls this only
+    // for one), read here on this task immediately before the open, outside the
+    // record's critical section. The generation is read first, so a mount the
+    // stat itself makes cannot count against the check (a mount bumps it only
+    // when the card was not mounted, and then the generation already moved at
+    // the unmount, so the start mismatches either way). It is read again after
+    // the filesystem work (PR 4 gate, R3): a media change during the stat
+    // reports a generation no admission holds (execCheckAcross), so a size read
+    // from a swapped card can never pass. The size is of the file open() opens:
+    // the same name and fs, and the same throwing FluidPath construction
+    // FileStream uses, so a failed mount leaves no half-built path (the
+    // error_code form returns early yet still runs ~FluidPath). A plain read: no
+    // fsmut wrapper and no reservation. Nothing escapes: any throw (no card,
+    // bad_alloc) leaves the size unknown, a Mismatch, and so the existing open
+    // failure.
+    auto stat = [&]() -> JobRec::ExecCheck {
+        const uint32_t before = MediaGen::current();
+        bool           known  = false;
+        uint32_t       size   = 0;
+        if (!full.empty()) {
+            try {
+                FluidPath       fp { full.c_str(), fs };
+                std::error_code ec;
+                auto            n = stdfs::file_size(fp, ec);
+                if (!ec && n <= UINT32_MAX) {
+                    known = true;
+                    size  = static_cast<uint32_t>(n);
+                }
+            } catch (...) {
+                known = false;
+            }
+        }
+        return JobLaunch::execCheckAcross(before, MediaGen::current(), known, size);
+    };
+    auto       open   = [&]() -> bool {
+        if (full.empty()) {
+            openErr = Error::InvalidValue;
+            return false;
+        }
+        try {
+            infile = new InputFile(fs, full.c_str(), auth_level, out, a);
+            return true;
+        } catch (const std::filesystem::filesystem_error& e) {
+            openErr = Error::FsFailedMount;
+            try {
+                log_error("Cannot open file: " << full << " (" << e.what() << ")");
+            } catch (...) {}  // I1: the log allocates; out of memory it must not escape the open
+        } catch (Error err) {
+            openErr = err;
+        } catch (...) {
+            // Final review, I1: bad_alloc from new InputFile (or anything else the
+            // constructor throws) is the same failed open (J4/J5), reported with no
+            // log line, which would allocate. Uncaught it would end the protocol task.
+            openErr = Error::FsFailedOpenFile;
+        }
         return false;
-    } catch (Error) {
-        log_error("Cannot open SD file after homing: " << path);
-        return false;
+    };
+    // F11: J3 refused the open. The file was never started or registered, so
+    // deleting it fires no job, OLED, log or position side effect (~InputFile).
+    auto discard = [&]() {
+        delete infile;
+        infile = nullptr;
+    };
+    JobLaunch::Result r = JobLaunch::execute(JobRec::instance(), a, after_homing, stat, open, discard);
+    if (r == JobLaunch::Result::OpenFailed && openErr == Error::Ok) {
+        // Spec 8.4: the re-check ended the record before any open was tried.
+        // Reported as the failed open it stands for; nothing card-related.
+        openErr = Error::FsFailedOpenFile;
     }
+    if (r == JobLaunch::Result::Opened) {
+        // Started and registered only after J3, so the poller never reads a
+        // file execute may still discard.
+        try {
+            infile->startJob();
+            allChannels.registration(infile);
+        } catch (...) {
+            // (Task 22b) startJob or registration threw (std::system_error from
+            // a lock, bad_alloc from push_back). J3 already ran, so the record
+            // is Running and teardownPending() is set. Leaking the unregistered
+            // file would refuse every launch and upload until reboot, and
+            // rethrowing would end the protocol task. Instead: end the record
+            // (J8, as a read failure), then delete the file. registration did
+            // not complete (push_back is all-or-nothing and the guard unlocks),
+            // so the poller never saw it. ~InputFile closes the file and then
+            // ends the teardown (onFileClosed). The explicit onFileClosed(a)
+            // after it is a no-op once the destructor has run it; it stays as
+            // a backstop. It matches only this admission, so it cannot end a newer
+            // job's teardown. Reported as a failed open: every caller already
+            // logs or replies for OpenFailed, so nothing is logged here (a log
+            // line allocates, and could throw again).
+            // J8 is not identity-checked (it ends whatever live record is
+            // Running), which is safe here: this launch's J3 made the record
+            // Running just above on this task, and no other launch can be
+            // admitted while it is non-terminal and teardownPending() is set,
+            // so the only Running record this can end is this launch's own.
+            // If a reset or cancel already moved it on, J8 is a no-op.
+            JobRec::instance().onReadError((int32_t)Error::FsFailedOpenFile);  // d3 J8
+            // PR3 review fix 3: the normal destructor runs the OLED post-run
+            // menu (an allocating copy), logs and syncs position before it
+            // closes; under continued OOM that throws out of the noexcept
+            // destructor and ends the task. Abandoned, it only clears the
+            // OLED latch, closes and ends the teardown.
+            infile->abandonLaunch();
+            delete infile;
+            infile = nullptr;
+            JobRec::instance().onFileClosed(a);
+            openErr = Error::FsFailedOpenFile;
+            return JobLaunch::Result::OpenFailed;
+        }
+    }
+    return r;
 }
 
 void protocol_run_pending_file_after_homing() {
     if (!PendingFileRun::has()) {
         return;  // homing was a bare $H / unrelated — nothing to run
     }
-    std::string path = PendingFileRun::take();   // consume (clears)
+    JobRec::Admission a;
+    std::string       path = PendingFileRun::take(a);  // consume (clears)
+    // Final review, I1: an unwind before the open below ends this admission (J5).
+    JobLaunch::UnwindGuard unwind(JobRec::instance(), a, PendingFileRun::clearIf);
     if (config->_oled) {
-        config->_oled->clear_popup();            // dismiss "Homing before file run…"
+        config->_oled->clear_popup();  // dismiss "Homing before file run…"
     }
     log_info("Running file after homing: " << path);
-    if (!open_and_register_sd_file(path) && config->_oled) {
-        config->_oled->popup_msg("Could not open\nfile after homing", 3000);
+    if (!path.empty() && config->_oled && config->_oled->_menu) {
+        std::string slashed = (path[0] == '/') ? path : ("/" + path);
+        config->_oled->_menu->set_completed_file(slashed.c_str());
+    }
+    Error openErr;
+    switch (protocol_execute_job_file("sd", path.c_str(), WebUI::AuthenticationLevel::LEVEL_ADMIN, allChannels, a, true, openErr)) {
+        case JobLaunch::Result::Opened:
+        case JobLaunch::Result::Stale:  // a reset or a newer admission retired it: report nothing
+            break;
+        case JobLaunch::Result::OpenFailed:  // d3 J5, made by execute
+            log_error("Cannot open SD file after homing: " << path << " (" << errorString(openErr) << ")");
+            popup_best_effort("Could not open\nfile after homing", 3000);
+            break;
     }
 }
 
 void protocol_on_homing_failed() {
+    JobRec::instance().onHomingFailed((int32_t)rtAlarm);  // d3 J6/J19; Homing::fail set rtAlarm just before
     if (!PendingFileRun::has()) {
         return;
     }
     PendingFileRun::clear();
     if (config->_oled) {
         config->_oled->clear_popup();
-        config->_oled->popup_msg("Homing before file\nrun unsuccessful", 3000);
     }
+    popup_best_effort("Homing before file\nrun unsuccessful", 3000);
 }
 
 static int32_t idleEndTime = 0;
@@ -203,7 +385,7 @@ static void request_safety_door() {
 TaskHandle_t outputTask = nullptr;
 
 // ( Stage 2) The dedicated low-priority core-0 WiFi task: runs wifi_config.handle()
-// (WS/HTTP/telnet/OTA/rss) + the TX-ring drain, off the real-time tasks, so a blocking
+// (WS/HTTP/telnet/rss) + the TX-ring drain, off the real-time tasks, so a blocking
 // socket op can never freeze input/OLED/USB/motion. nullptr until start_polling().
 // At GLOBAL scope (WifiConfig.cpp externs ::wifiTask for the teardown task-check).
 TaskHandle_t wifiTask = nullptr;
@@ -219,7 +401,13 @@ struct LogMessage {
 // Count of messages dropped because the output queue stayed full past the
 // bounded enqueue wait. Nonzero means a channel was not draining (e.g. the host
 // stopped reading); the data is discarded rather than wedging the producer.
-static uint32_t messages_dropped = 0;
+// Incremented from every task that logs, so atomic; reported by [ESP420]
+// (output_messages_dropped()).
+static std::atomic<uint32_t> messages_dropped { 0 };
+
+uint32_t output_messages_dropped() {
+    return messages_dropped.load(std::memory_order_relaxed);
+}
 
 //  Full-mute diagnostics. Query-only via [ESP420]; cheap (a few millis()
 // reads per delivered line). These let a field or bench observer tell whether the
@@ -245,7 +433,7 @@ char              g_poll_chan[24]      = "";// ( r3) channel whose pollLine the 
 volatile uint32_t g_bcast_slow_ms     = 0;  // worst single per-leaf broadcast write
 char              g_bcast_slow_leaf[24] = "";// name of the slowest broadcast leaf (USB/WS/OLED/...)
 volatile uint32_t g_bcast_slow_count  = 0;  // per-leaf broadcast writes >= the leaf threshold
-volatile uint8_t  g_wifi_svc          = 0;  // ( r4) WiFi service the wifi_task is in (1=OTA 2=web 3=telnet 4=rss)
+volatile uint8_t  g_wifi_svc          = 0;  // ( r4) WiFi service the wifi_task is in (1=unused 2=web 3=telnet 4=rss)
 volatile uint8_t  g_out_netwrite      = 0;  // ( r4) output_loop parked in a network leaf write (1=ws 2=telnet)
 static const uint32_t FULLMUTE_STALL_MS = 50;
 
@@ -307,28 +495,35 @@ static inline bool is_ack_line(const char* s) {
 //     the queue is already full.
 //   - Acks get a short bounded wait, then drop; informational lines drop
 //     immediately when the queue is full.
+// The FreeRTOS side of OutputQueue::enqueue (OutputQueueRules.h, where the
+// wait and drop policy lives and is host-tested).
+struct RtosOutputPort {
+    bool send(const LogMessage& msg, uint32_t waitMs) {
+        const BaseType_t sent = xQueueSend(message_queue, &msg, pdMS_TO_TICKS(waitMs));
+        return sent == pdTRUE;
+    }
+    void discard(LogMessage& msg) {
+        if (msg.channel) {
+            msg.channel->pendingOutDec();
+        }
+        if (msg.isString) {
+            delete static_cast<std::string*>(msg.line);
+        }
+    }
+};
+
 static void enqueue_message(LogMessage& msg, bool droppable) {
     // Count this queued reference to the channel up front; deliver_message
-    // releases it after delivery, and every drop path below releases it too.
+    // releases it after delivery, and the drop path (discard) releases it too.
     // The kill-drain in AllChannels::pollLine() will not free the channel
     // while the count is nonzero.
     if (msg.channel) {
         msg.channel->pendingOutInc();
     }
-    TickType_t wait = droppable ? 0 : pdMS_TO_TICKS(250);
-    if (outputTask && xTaskGetCurrentTaskHandle() == outputTask) {
-        wait = 0;  // never block the sole drainer, even for an ack
-    }
-    if (xQueueSend(message_queue, &msg, wait)) {
-        return;
-    }
-    if (msg.channel) {
-        msg.channel->pendingOutDec();
-    }
-    if (msg.isString) {
-        delete static_cast<std::string*>(msg.line);
-    }
-    ++messages_dropped;
+    // Never block the sole drainer, even for an ack.
+    const bool     onDrainer = outputTask && xTaskGetCurrentTaskHandle() == outputTask;
+    RtosOutputPort port;
+    OutputQueue::enqueue(port, msg, droppable, onDrainer, messages_dropped);
 }
 
 void drain_messages() {
@@ -531,7 +726,7 @@ void output_loop(void* unused) {
 // ( Stage 2) THE DECOUPLE. The dedicated low-priority core-0 WiFi task runs every
 // blocking-capable network op off the real-time tasks:
 //   - wifi_config.handle()  = WS server loop()/RX, HTTP handleClient/file-serve,
-//     telnet accept/disconnect, OTA, rss, captive-portal DNS, periodic reconnect.
+//     telnet accept/disconnect, rss, captive-portal DNS, periodic reconnect.
 //   - drainTxRings()        = the actual sendBIN / WiFiClient::write socket sends.
 // A ~10 s socket block HERE is harmless: the poller (input+OLED) and output_loop (USB
 // delivery) touch only in-memory queues, and at equal priority (P-B) a blocked wifi_task
@@ -549,6 +744,31 @@ void wifi_task(void* unused) {
         // server delete never races a webServer.handle()/handleClient on this task.
         WebUI::wifi_config.lifecycleService();
         if (WebUI::wifi_config.isOn()) {
+#ifdef ENABLE_WIFI
+            // Pairing (spec 4.7): an onAuthChange listener only raised a flag;
+            // the sockets it revokes are closed here, on the task that owns
+            // them, before this pass serves any socket.
+            //
+            // The sweep allocates (the socket list, the mDNS TXT records). At
+            // the heap floor a bad_alloc must not escape and abort wifi_task:
+            // nothing reboots as a fix. The flag is raised again so the next
+            // pass retries; logged once per failing streak. Input from the
+            // sockets it would close is already stopped (WSChannel::pollLine).
+            static bool s_authSweepFailed = false;
+            try {
+                WebUI::WSChannels::serviceAuthChange();
+                WebUI::ApiV2::servicePairTxt();
+                s_authSweepFailed = false;
+            } catch (std::bad_alloc&) {
+                WebUI::WSChannels::noteAuthChange();
+                if (!s_authSweepFailed) {
+                    s_authSweepFailed = true;
+                    try {
+                        log_warn("Pairing: low memory, closing revoked sockets is retried");
+                    } catch (...) {}
+                }
+            }
+#endif
             WebUI::wifi_config.handle();
             // Drain the per-channel TX rings (lifted verbatim from Stage-1 output_loop;
             // dirty-gated so an idle pass is one atomic load). The socket sends here may
@@ -591,9 +811,9 @@ void polling_loop(void* unused) {
         // Polling is paused when xmodem is using a channel for binary upload
         if (pollingPaused) {
             // Keep display alive during xmodem transfers.
-            // INVARIANT: Safe to call updateBusyScreen() here only because
-            // pollingPaused is set exclusively when xmodemReceive() blocks
-            // the main loop — no concurrent buffer access.
+            // INVARIANT ( F2): the poller is the only task that flushes
+            // the OLED or draws the busy overlay, paused or not; the protocol
+            // loop does neither.
             if (config->_oled) {
                 g_poll_phase = 11;  //  paused: updateBusyScreen
                 config->_oled->updateBusyScreen();
@@ -605,11 +825,31 @@ void polling_loop(void* unused) {
             continue;
         }
 
+        // Spec 6.2, Task 22 fix round 1: a blind period XModem handed off
+        // ends here, on the first unpaused pass: the pins are polled once, so
+        // a card-detect edge missed while paused is handled on this task (the
+        // only one that handles them, as on main), and only then does
+        // detect_blind drop and the generation bump.
+        MediaGen::consumePendingBlindExits([] { poll_gpios(); });
+
         // Read ultrasonic sensor
         // protocol_read_ultrasonic(); // DISABLED 2025-08-29 --WHO.
 
-        // Process display refresh if needed
+        // Busy overlay, then display refresh if needed.  F2: this task
+        // is the only OLED flusher (outside boot and the reboot paths;
+        // tests/OledOwnershipTest.cpp pins every flush site) and it draws the
+        // overlay, so the overlay's draw and the flush never race each other.
+        // Other tasks draw without I2C: the output task the job screen (the
+        // OLED channel's status reports), core 1 through refresh_display.
+        // processDisplayRefresh() sends at most one bounded page per pass
+        // ( D), so the job screen and its 1 Hz timer keep updating during
+        // motion without a long I2C hold.
         if (config->_oled) {
+            g_poll_phase = 14;      //  updateBusyScreen / cleanupAfterBusy (draw only, no I2C)
+            config->_oled->updateBusyScreen();
+            if (!config->_oled->isBusy()) {
+                config->_oled->cleanupAfterBusy();
+            }
             g_poll_phase = 2;       //  processDisplayRefresh (OLED I2C)
             config->_oled->processDisplayRefresh();
         }
@@ -729,9 +969,36 @@ void do_heartbeat() {
 }
 #endif
 
+void with_poller_suspended(const std::function<void()>& fn) {
+    std::recursive_mutex&  arena = config->_oled->_menu->sd_table().mutex();
+    // A null handle would suspend the calling task itself while it holds the arena lock.
+    Pairing::ScopedSuspend guard(
+        arena,
+        [] {
+            if (pollingTask) {
+                vTaskSuspend(pollingTask);
+            }
+        },
+        [] {
+            if (pollingTask) {
+                vTaskResume(pollingTask);
+            }
+        });
+    fn();
+}
+
 void stop_polling() {
     if (pollingTask) {
-        vTaskSuspend(pollingTask);
+        // The suspension outlives this call (start_polling resumes it), so no
+        // ScopedSuspend; but the arena lock is still held across the
+        // suspension, so the poller is not left suspended holding it while
+        // the reset path runs.
+        if (config && config->_oled && config->_oled->_menu) {
+            std::lock_guard<std::recursive_mutex> arena(config->_oled->_menu->sd_table().mutex());
+            vTaskSuspend(pollingTask);
+        } else {
+            vTaskSuspend(pollingTask);
+        }
     }
 }
 
@@ -917,10 +1184,15 @@ static void check_startup_state() {
         report_error_message(Message::ConfigAlarmLock);
         // Add popup for recovery
         if (config && config->_oled) {
-            config->_oled->popup_msg(
-                "Config file error.\nPress button to load recovery config and restart.",
-                0
-            );
+            if (localfs_damaged) {
+                // : the local filesystem was left intact, not formatted.
+                config->_oled->popup_msg("Local storage damaged.\nSettings kept.\nSee the serial log.", 0);
+            } else {
+                config->_oled->popup_msg(
+                    "Config file error.\nPress button to load recovery config and restart.",
+                    0
+                );
+            }
         }
     } else {
         // Perform some machine checks to make sure everything is good to go.
@@ -946,8 +1218,115 @@ static void check_startup_state() {
 const uint32_t heapWarnThreshold = 15000;
 
 uint32_t heapLowWater = UINT_MAX;
+uint32_t g_http_oom   = 0;
+static HeapWarnLimiter heapWarnLimiter;
+
+// The fsmut hooks (spec 8.3, Task 30). reserve, release and conflicts take
+// JobRec's critical section and are installed in every build, since every build
+// has SD writers and installs pins (menu and USB launches). invalidate is the
+// upload cache's (ApiV2, under its portMUX; the epoch moves with an atomic add),
+// so it is null without WiFi, where there is no cache. FsMutate calls them one
+// after another, so the two sections never nest.
+static int  fsReserve(const char* a, const char* b, bool recursive) {
+    return JobRec::instance().reserveMutation(JobRec::MutationPaths { a, b, recursive });
+}
+static void fsRelease(int handle) {
+    JobRec::instance().releaseMutation(handle);
+}
+static bool fsConflicts(const char* a, const char* b, bool recursive) {
+    return JobRec::instance().mutationWouldConflict(JobRec::MutationPaths { a, b, recursive });
+}
+static bool fsExtendToAncestors(int handle) {
+    return JobRec::instance().extendMutationToAncestors(handle);
+}
+#ifdef ENABLE_WIFI
+static const fsmut::Hooks kFsHooks { fsReserve, fsRelease, WebUI::ApiV2::noteSdMutation, fsConflicts, fsExtendToAncestors };
+#else
+static const fsmut::Hooks kFsHooks { fsReserve, fsRelease, nullptr, fsConflicts, fsExtendToAncestors };
+#endif
+
+// JobRec's boot, then the fsmut hooks: from here every SD mutation and
+// write-open reserves its paths against the job pin (and, with WiFi,
+// invalidates the upload cache). Installed after boot, so the reservations use
+// JobRec's critical section, and before start_polling creates the polling and
+// fnc_wifi tasks. Until now no pin and no cache entry can exist, so the
+// pass-through before it is exact.
+static void jobRecBoot() {
+    JobRec::boot();
+    fsmut::install(&kFsHooks);
+}
+
+// "Pair new device" menu edits from the protocol task (presses and the
+// auto-show). Lock order in Menu.h. With the polling task running: the pair
+// lock (waits out a tick in progress; the tick only try-locks it, so it never
+// waits on us), then `pre`, which may read the flow through withBook (_flows,
+// taken and released). Then the SD arena lock, still with the poller
+// running, so the poller is never suspended holding it (the menu draw takes
+// it). Only then is the poller suspended for the menu edit and draw, and
+// nothing in `fn` calls the Service.
+static void pair_menu_edit(Menu* menu, const std::function<void()>& pre, const std::function<void()>& fn) {
+    std::lock_guard<std::mutex> pairLock(menu->pair_lock());
+    if (pre) {
+        pre();
+    }
+    with_poller_suspended(fn);
+}
+
+// Spec section 4: a session that keys while the pair screen is not current
+// (the user pressed Back, or never came back) must still have its code
+// shown. The Service publishes CodeFlow::keyedSeq lock-free after every
+// withBook; a change opens the pair screen (without touching the window)
+// once the machine can show it: Idle, no file job, no non-terminal job
+// record, no line waiting on a channel, a usable display, no popup or busy
+// screen, not jogging. A change that cannot be shown within
+// a Keyed period (kKeyedMs) is dropped: that session has ended by then.
+// Runs on the protocol task, which owns menu navigation.
+static void protocol_pair_autoshow() {
+    static bool     primed  = false;
+    static uint32_t seen    = 0;
+    static bool     pending = false;
+    static uint64_t since   = 0;
+
+    OLED* oled = config->_oled;
+    if (oled == nullptr || !oled->isUsable() || oled->_menu == nullptr) {
+        return;
+    }
+    const uint32_t seq = Pairing::service().keyedSeq();
+    if (!primed) {
+        primed = true;
+        seen   = seq;
+    }
+    if (seq != seen) {
+        seen    = seq;
+        pending = true;
+        since   = Pairing::nowMs();
+    }
+    if (!pending) {
+        return;
+    }
+    if (Pairing::nowMs() - since >= Pairing::kKeyedMs) {
+        pending = false;
+        return;
+    }
+    Menu* menu = oled->_menu;
+    // Plotting comes first: also hold off while any job record is live
+    // (a job between lines can read Idle) and while a channel has a line
+    // waiting for dispatch (a host streaming G-code).
+    if (sys.state != State::Idle || oled->is_file_job_running() || oled->showing_popup() || oled->isBusy() ||
+        oled->get_jog_state() != JogState::Idle || menu->is_jogging_menu() || JobRec::instance().hasNonTerminal() ||
+        activeChannel.load() != nullptr) {
+        return;  // still pending
+    }
+    pending = false;
+    if (menu->is_pair_window_menu()) {
+        return;  // the tick shows the code
+    }
+    oled->saver_wake();
+    pair_menu_edit(menu, [menu] { menu->pair_read(); }, [menu] { menu->open_pair_window_menu(); });
+}
 
 void protocol_main_loop() {
+    static const bool jobRecBooted = (jobRecBoot(), true); (void)jobRecBooted;  // d3 J20: once per power-on; this loop is re-entered after every reset (Main.cpp loop())
     log_debug("Running task from core:" << xPortGetCoreID());
     check_startup_state();
     start_polling();
@@ -999,14 +1378,11 @@ void protocol_main_loop() {
         protocol_auto_cycle_start();
         protocol_execute_realtime();  // Runtime command check point.
 
-        // BusyScreen: always call updateBusyScreen (handles Off→Stage1
-        // transition), then cleanup when not busy.
-        if (config->_oled) {
-            config->_oled->updateBusyScreen();
-            if (!config->_oled->isBusy()) {
-                config->_oled->cleanupAfterBusy();
-            }
-        }
+        //  F2: the busy overlay is evaluated, drawn and flushed on the
+        // core-0 poller (polling_loop), which is the only task that draws or
+        // flushes the OLED. The protocol loop does no OLED I2C: a synchronous
+        // overlay flush here blocked it ~16 ms on the bus during motion
+        // (L9 where=oled).
 
         if (sys.abort) {
             stop_polling();
@@ -1028,10 +1404,15 @@ void protocol_main_loop() {
             idleEndTime = 0;  //
             config->_axes->set_disable(true);
         }
+
+        protocol_pair_autoshow();
         uint32_t newHeapSize = xPortGetFreeHeapSize();
         if (newHeapSize < heapLowWater) {
             heapLowWater = newHeapSize;
-            if (heapLowWater < heapWarnThreshold) {
+            // At most one warning per 1 KB of further drop and per 500 ms
+            // (, R1e; HeapWarnLimiter.h): a burst of warnings was itself
+            // eating the last of the heap.
+            if (heapWarnLimiter.shouldWarn(heapLowWater, heapWarnThreshold, millis())) {
 #ifdef DEBUG_HEAP_INSTRUMENTATION
                 log_warn("Low memory: " << heapLowWater << " bytes, largest-internal: "
                          << heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) << " bytes");
@@ -1130,6 +1511,7 @@ static void protocol_do_alarm() {
     }
 #endif
     alarm_msg(rtAlarm);
+    if (JobRec::instance().onAlarm((int32_t)rtAlarm, false)) PendingFileRun::clear();  // d3 J17a/J19a; no InputFile-registered query exists, so false
     if (rtAlarm == ExecAlarm::HardLimit || rtAlarm == ExecAlarm::SoftLimit) {
         if(rtAlarm == ExecAlarm::SoftLimit){
           report_error_message(Message::SoftLimitLock);
@@ -1599,6 +1981,91 @@ static void protocol_do_card_detect(void* arg) {
     // Do nothing, use update() in CardDetectPin instead
 }
 
+// Admission for an OLED launcher (spec 5.1): selected file, Run Latest, Run
+// Again, Run Next. The machine state is read at the admit call. A refusal (the
+// machine not Idle, a job admitted or active, or an upload holding the card,
+// spec 5.6) shows the busy popup and changes nothing.
+static bool admit_menu_launch(const char* path, JobRec::Admission& a) {
+    JobRec::AdmitResult r;
+    {
+        // Spec 8.3: pinned until the open. Building the pin path allocates; out of
+        // memory there (PR 4 gate, R5) refuses the launch like a busy machine,
+        // before any admission, so nothing is recorded or pinned. The handler only
+        // sets a flag. The refusal cannot throw: the literal line queues a pointer
+        // into a static FreeRTOS queue (no heap), and the popup, which does
+        // allocate (popup_msg builds strings and vectors), is best effort; both
+        // are inside a try that swallows any exception, so nothing escapes.
+        std::string pin;
+        bool        oom = false;
+        try {
+            pin = protocol_job_pin_path("sd", path);
+        } catch (const std::bad_alloc&) {
+            oom = true;
+        }
+        if (oom) {
+            try {
+                send_line(allChannels, "[MSG:WARN: Cannot run: out of memory]", true);
+                config->_oled->popup_msg("Machine busy", 3000);
+            } catch (...) {}
+            return false;
+        }
+        r = JobRec::instance().admit(JobRec::Origin::Menu, path, sys.state == State::Idle, a, JobRec::kNoMediaGen, pin.c_str());  // d3 J1
+    }
+    if (r == JobRec::AdmitResult::Admitted) {
+        return true;
+    }
+    if (r == JobRec::AdmitResult::UploadReserved) {
+        log_info("Cannot run " << path << ": an upload is in progress");
+        config->_oled->popup_msg("Upload in\nprogress", 3000);
+        return false;
+    }
+    if (r == JobRec::AdmitResult::MutationReserved) {
+        log_info("Cannot run " << path << ": the file is being changed");  // then the busy popup below
+    }
+    log_info("Cannot run " << path << ": machine busy");
+    config->_oled->popup_msg("Machine busy", 3000);
+    return false;
+}
+
+// The immediate open for an OLED launcher, through execute (J3, or J4 on a
+// failed open). Stale reports nothing.
+static void run_menu_launch(const char* path, const JobRec::Admission& a) {
+    Error openErr;
+    if (protocol_execute_job_file("sd", path, WebUI::AuthenticationLevel::LEVEL_ADMIN, allChannels, a, false, openErr) !=
+        JobLaunch::Result::OpenFailed) {
+        return;
+    }
+    log_error("Cannot open SD file: " << path << " (" << errorString(openErr) << ")");
+    popup_best_effort(openErr == Error::FsFailedMount ? "microSD card not\ndetected" : "Cannot open\nSD file", 3000);
+}
+
+// What an OLED launcher records before an immediate open.
+enum class MenuRunNote : uint8_t { Log, CompletedFile, CompletedFromRecent };
+
+// The admitted part of every OLED launch (spec 5.1): home first if needed, else note
+// the run and open it now. Final review, I1: the UnwindGuard ends the admission (J4,
+// or J5 once homing started) and clears the post-homing run it armed if anything
+// here throws before the file opens.
+static void execute_menu_launch(const char* path, const JobRec::Admission& a, MenuRunNote note) {
+    JobLaunch::UnwindGuard unwind(JobRec::instance(), a, PendingFileRun::clearIf);
+    if (protocol_home_before_run_if_needed(path, a)) {
+        return;  // Homing started; the file auto-runs on completion.
+    }
+    switch (note) {
+        case MenuRunNote::Log:
+            log_info("launch_sd_file: " << path);
+            break;
+        case MenuRunNote::CompletedFile:
+            log_info("Passing path to InputFile: " << path);
+            config->_oled->_menu->set_completed_file(path);
+            break;
+        case MenuRunNote::CompletedFromRecent:
+            config->_oled->_menu->set_completed_file_from_recent();  // store run file path
+            break;
+    }
+    run_menu_launch(path, a);
+}
+
 // Launches an SD gcode file by base-relative path. Strips any completion prefix,
 // constructs the InputFile, and registers it. Reports open failures via popups.
 // Does NOT set the completed-file path or home — callers own those.
@@ -1617,21 +2084,180 @@ static void launch_sd_file(const char* path) {
         config->_oled->popup_msg("Cannot prepare\nfile to run", 3000);
         return;
     }
-    if (protocol_home_before_run_if_needed(path_to_open)) {
-        return;  // Homing started; file auto-runs on completion.
+    JobRec::Admission a;
+    if (!admit_menu_launch(path_to_open, a)) {
+        CompletionMark::restore_after_refused_start(stripped_storage);  // as legacy runFile 
+        return;
     }
-    log_info("launch_sd_file: " << path_to_open);
-    try {
-        InputFile* infile = new InputFile(
-            "sd", path_to_open, WebUI::AuthenticationLevel::LEVEL_ADMIN, allChannels);
-        allChannels.registration(infile);
-    } catch (const std::filesystem::filesystem_error& e) {
-        log_error("Cannot open SD file: " << e.what());
-        config->_oled->popup_msg("microSD card not\ndetected", 3000);
-    } catch (Error) {
-        log_error("Cannot open SD file: " << path_to_open);
-        config->_oled->popup_msg("Cannot open\nSD file", 3000);
+    execute_menu_launch(path_to_open, a, MenuRunNote::Log);
+}
+
+// Pairing menu (Settings > Pair new device / Paired devices / Forget all
+// devices / Allow open network access, and their confirms and the pair
+// screen). Returns true when the press was handled here. Runs on the protocol task; a Service change blocks for its NVS write,
+// which is fine because writes are refused while a job runs. The menu edits
+// and popup run with the polling task suspended, like the Wi-Fi toggle, and
+// the Service call itself runs with it resumed.
+static bool protocol_pairing_press() {
+    Menu* menu = config->_oled->_menu;
+
+    // Arena lock before the suspension: the poller may be drawing a row
+    // under it, and the edit redraws synchronously (with_poller_suspended).
+    auto menuEdit = [](const std::function<void()>& fn) { with_poller_suspended(fn); };
+    auto finish = [&](Pairing::Tx t, const char* okMsg) {
+        const char* msg = Pairing::MenuText::txMessage(t);
+        config->_oled->popup_msg(msg ? msg : okMsg);
+    };
+    // "Pair new device" edits: see pair_menu_edit.
+    auto pairEdit = [&](const std::function<void()>& pre, const std::function<void()>& fn) { pair_menu_edit(menu, pre, fn); };
+
+    // The pair screen first, before anything reads a row: the tick may be
+    // rebuilding its rows on the polling task, so the selected row is read
+    // under the pair lock, by position (the client name is user text).
+    if (menu->is_pair_window_menu()) {
+        // The role and the id of the session whose screen is shown, read
+        // together: Confirm and Reject act only on that session, so a press
+        // on a screen up to one tick stale never reaches a session whose
+        // code was not shown (CodeFlow::confirm(now, id)).
+        int              role;
+        Pairing::Nonce16 shown;
+        {
+            std::lock_guard<std::mutex> pairLock(menu->pair_lock());
+            role  = menu->pair_selected_role();
+            shown = menu->pair_shown_session();
+        }
+        using Role = Pairing::MenuText::PairRowRole;
+        auto readFlow = [&] { menu->pair_read(); };
+        switch (role) {
+            case static_cast<int>(Role::Back):
+                // The window stays open.
+                pairEdit(nullptr, [&] { menu->exit_submenu(); });
+                break;
+            case static_cast<int>(Role::Confirm): {
+                const uint64_t now = Pairing::nowMs();
+                Pairing::service().withBook([&](Pairing::FlowBook& b) { b.code.confirm(now, shown); });  // a mismatch does nothing
+                pairEdit(readFlow, [&] { menu->pair_show(); });
+                break;
+            }
+            case static_cast<int>(Role::Reject): {
+                const uint64_t now = Pairing::nowMs();
+                Pairing::service().withBook([&](Pairing::FlowBook& b) { b.code.reject(now, shown); });
+                pairEdit(readFlow, [&] { menu->pair_show(); });
+                break;
+            }
+            case static_cast<int>(Role::CancelPairing):
+                // _writer, then _flows: no lock of ours is held.
+                Pairing::service().cancelCodeWindow();
+                pairEdit([&] { menu->clear_pair_outcome(); }, [&] { menu->close_pair_window_menu(); });
+                break;
+            case static_cast<int>(Role::Ok):
+                // Back to the window screen while there is something to show
+                // (the window is open, a session is live, or another outcome
+                // is pending), else to Settings.
+                pairEdit(
+                    [&] {
+                        menu->clear_pair_outcome();
+                        menu->pair_read();
+                    },
+                    [&] {
+                        if (menu->pair_has_screen()) {
+                            menu->pair_show();
+                        } else {
+                            menu->close_pair_window_menu();
+                        }
+                    });
+                break;
+            default:  // Inert rows, or no row
+                break;
+        }
+        return true;
     }
+
+    const char* name = menu->get_selected()->display_name;
+
+    if (menu->is_settings_menu()) {
+        if (strcmp(name, kPairNewDeviceLabel) == 0) {
+            if (!Pairing::service().writeAllowedNow()) {
+                menuEdit([&] { config->_oled->popup_msg(Pairing::MenuText::txMessage(Pairing::Tx::Refused)); });
+                return true;
+            }
+            // Opens the window, or restarts it (deadline and quota) when it
+            // is open; a live session is untouched (ruling 8). A pending
+            // outcome from an earlier window is dropped: the user asked for
+            // a new pairing.
+            const uint64_t now = Pairing::nowMs();
+            Pairing::service().withBook([&](Pairing::FlowBook& b) {
+                b.code.openWindow(now);
+                Pairing::CodeState            st;
+                Pairing::PairWire::FailReason r;
+                std::string                   ignored;
+                try {
+                    b.code.takeOutcome(st, r, ignored);
+                } catch (...) {
+                    // Short of heap: the outcome is shown instead; OK clears it.
+                }
+            });
+            pairEdit(
+                [&] {
+                    menu->clear_pair_outcome();
+                    menu->pair_read();
+                },
+                [&] { menu->open_pair_window_menu(); });
+        } else if (strcmp(name, kPairedDevicesLabel) == 0) {
+            menuEdit([&] { menu->open_paired_menu(); });
+        } else if (strcmp(name, kForgetAllLabel) == 0) {
+            menuEdit([&] { menu->open_pair_confirm(PairAction::ForgetAll); });
+        } else if (strcmp(name, kAllowOpenLabel) == 0) {
+            menuEdit([&] { menu->open_pair_confirm(PairAction::AllowOpen); });
+        } else if (strncmp(name, "Access: ", 8) == 0) {
+            // : the access mode status row does nothing.
+        } else {
+            return false;
+        }
+        return true;
+    }
+    if (menu->is_paired_menu()) {
+        // Rows are chosen by position: a device's name is user text and may
+        // equal any label.
+        const int idx = menu->paired_selected_index();
+        if (idx >= 0) {
+            menuEdit([&] { menu->open_pair_confirm(PairAction::ForgetOne, idx); });
+        } else if (strcmp(name, BACK_LABEL) == 0) {
+            menuEdit([&] { menu->exit_submenu(); });
+        }  // else: the "No paired devices" row does nothing
+        return true;
+    }
+    if (menu->is_pair_confirm_menu()) {
+        // Rows are chosen by position: the forget confirm lists the device's
+        // name, which is user text and may equal any label .
+        const PairAction     action = menu->pair_action();
+        const PairConfirmRow row    = menu->pair_confirm_selected_row();
+        if (row == PairConfirmRow::Cancel) {
+            menuEdit([&] { menu->close_pair_confirm(); });
+        } else if (row != PairConfirmRow::Action) {
+            // the text rows do nothing
+        } else if (strcmp(name, kPairForgetConfirmLabel) == 0 && action == PairAction::ForgetOne) {
+            Pairing::Tx t = Pairing::service().forget(menu->pair_target());
+            menuEdit([&] {
+                menu->close_pair_confirm();
+                finish(t, "Device forgotten");
+            });
+        } else if (strcmp(name, kPairForgetAllConfirm) == 0 && action == PairAction::ForgetAll) {
+            Pairing::Tx t = Pairing::service().forgetAll();
+            menuEdit([&] {
+                menu->close_pair_confirm();
+                finish(t, "All devices forgotten");
+            });
+        } else if (strcmp(name, kPairAllowOpenConfirm) == 0 && action == PairAction::AllowOpen) {
+            Pairing::Tx t = Pairing::service().allowOpen();
+            menuEdit([&] {
+                menu->close_pair_confirm();
+                finish(t, "Open network access allowed");
+            });
+        }
+        return true;
+    }
+    return false;
 }
 
 static void protocol_do_enter() {
@@ -1784,6 +2410,12 @@ static void protocol_do_enter() {
                     break;
                 }
 
+                // Pairing items come first: device names are user text, so they
+                // must never reach the name-based dispatch below.
+                if (protocol_pairing_press()) {
+                    break;
+                }
+
                 if (config->_oled->_menu->sd_browse_active()) {
                     sdfiles::EntryId outFile = sdfiles::kInvalidEntry;
                     // Hold the arena lock from id-resolution (activate) THROUGH the
@@ -1847,22 +2479,18 @@ static void protocol_do_enter() {
                                     // homing, or opening — do not plot under a ✓ name.
                                     log_error("CompletionMark: cannot prepare file to run: " << pathbuf);
                                     config->_oled->popup_msg("Cannot prepare\nfile to run", 3000);
-                                } else if (protocol_home_before_run_if_needed(path_to_open)) {
-                                    // Homing started; file auto-runs on completion
-                                    // (completed-file set by open_and_register_sd_file).
                                 } else {
-                                    log_info("Passing path to InputFile: " << path_to_open);
-                                    config->_oled->_menu->set_completed_file(path_to_open);
-                                    try {
-                                        InputFile* infile = new InputFile(
-                                            "sd", path_to_open, WebUI::AuthenticationLevel::LEVEL_ADMIN, allChannels);
-                                        allChannels.registration(infile);
-                                    } catch (const std::filesystem::filesystem_error& e) {
-                                        log_error("Cannot open SD file: " << e.what());
-                                        config->_oled->popup_msg("microSD card not\ndetected", 3000);
-                                    } catch (Error) {
-                                        log_error("Cannot open SD file: " << path_to_open);
-                                        config->_oled->popup_msg("Cannot open\nSD file", 3000);
+                                    JobRec::Admission a;
+                                    if (!admit_menu_launch(path_to_open, a)) {
+                                        // Refused (busy, an upload): the busy
+                                        // popup is up and nothing opens or homes. Put back the
+                                        // completion mark resolve_with_strip removed, as legacy
+                                        // runFile does .
+                                        CompletionMark::restore_after_refused_start(stripped_storage);
+                                    } else {
+                                        // Homing first if needed (completed-file set by
+                                        // protocol_run_pending_file_after_homing), else open now.
+                                        execute_menu_launch(path_to_open, a, MenuRunNote::CompletedFile);
                                     }
                                 }
                             }
@@ -1915,8 +2543,30 @@ static void protocol_do_enter() {
                 // Factory Reset command
                 } else if (strcmp(config->_oled->_menu->get_selected()->display_name, "Confirm Factory Reset") == 0) {
                     //config->_oled->popup_msg("Factory Reset Test!");
+                    // Pairing is cleared first: a new device key (a new kid) is
+                    // drawn and saved to both pairing slots with no devices,
+                    // enforcing. On any non-Ok result stop here and let the user
+                    // try again: either nothing was reset, or (a failed mirror
+                    // write, StorageError) pairing alone was reset and the
+                    // settings were not; repeating the reset finishes it.
+                    // ($RST and $NVX never come here.)
+                    // The upload reservation is taken here and held through the
+                    // pairing reset, settings_restore and the restart, and never
+                    // released on success (the chip restarts): no job is admitted
+                    // and no SD upload starts while settings are erased. A refused
+                    // or failed reset leaves this scope (break), which releases it.
+                    JobRec::UploadReservation untilRestart(JobRec::instance());
+                    {
+                        Pairing::Tx pt = Pairing::service().resetForFactory(untilRestart);
+                        if (pt != Pairing::Tx::Ok) {
+                            config->_oled->popup_msg(Pairing::MenuText::txMessage(pt));
+                            break;
+                        }
+                    }
                     // Restore settings to defaults
-                    settings_restore(SettingsRestore::Wifi | SettingsRestore::Defaults | SettingsRestore::StartupLines | SettingsRestore::Parameters);
+                    // A coordinate offset not persisted is logged (settings_restore);
+                    // the restart goes ahead, and that offset may return after it.
+                    (void)settings_restore(SettingsRestore::Wifi | SettingsRestore::Defaults | SettingsRestore::StartupLines | SettingsRestore::Parameters, true);  // the confirmed OLED menu is local
 
                     // Restart when done
                     ESP.restart();
@@ -1954,7 +2604,7 @@ static void protocol_do_enter() {
                     }
                 
                 // Wifi commands
-                } else if (strcmp(config->_oled->_menu->get_selected()->display_name, "Turn WiFi ON") == 0) {
+                } else if (strcmp(config->_oled->_menu->get_selected()->display_name, kWifiOnLabel) == 0) {
                     // Only reachable when config->_wifiMode == -1 (user control)
                     // Persist the restored mode and reboot. In-session
                     // wifi_config.begin() exercises the bring-up leak path
@@ -1976,23 +2626,26 @@ static void protocol_do_enter() {
                     // OLED. Suspending here gives the protocol task
                     // exclusive ownership of the buffer write + flush
                     // for the brief reboot window. No vTaskResume —
-                    // we're rebooting, the task table is discarded.
-                    vTaskSuspend(pollingTask);
-                    config->_oled->popup_msg("Restarting to enable WiFi", 0);
-                    // Force the OLED buffer to the screen synchronously
-                    // before reboot. SSD1306_I2C::display() only sets a
-                    // dirty flag; the actual I²C push happens later in
-                    // performDisplayUpdate(), called from the (now
-                    // suspended) polling task. Flush here ourselves.
-                    {
-                        SSD1306_I2C* ssd1306 = static_cast<SSD1306_I2C*>(config->_oled->_oled);
-                        if (ssd1306) {
-                            ssd1306->performDisplayUpdate();
+                    // we're rebooting, the task table is discarded. The
+                    // arena lock is taken first (with_poller_suspended), so
+                    // the poller is never suspended holding it.
+                    with_poller_suspended([] {
+                        config->_oled->popup_msg("Restarting to enable Wi-Fi", 0);
+                        // Force the OLED buffer to the screen synchronously
+                        // before reboot. SSD1306_I2C::display() only sets a
+                        // dirty flag; the actual I²C push happens later in
+                        // performDisplayUpdate(), called from the (now
+                        // suspended) polling task. Flush here ourselves.
+                        {
+                            SSD1306_I2C* ssd1306 = static_cast<SSD1306_I2C*>(config->_oled->_oled);
+                            if (ssd1306) {
+                                ssd1306->flushNow();
+                            }
                         }
-                    }
-                    ESP.restart();
-                    while (1) {}
-                } else if (strcmp(config->_oled->_menu->get_selected()->display_name, "Turn WiFi OFF") == 0) {
+                        ESP.restart();
+                        while (1) {}
+                    });
+                } else if (strcmp(config->_oled->_menu->get_selected()->display_name, kWifiOffLabel) == 0) {
                     // Save current mode for restore-on-toggle, if different
                     {
                         int8_t activeMode = (config->_wifiMode >= 0) ? config->_wifiMode : WebUI::wifi_mode->get();
@@ -2018,35 +2671,37 @@ static void protocol_do_enter() {
                     // list mid-modification) and popup_msg (writing the
                     // OLED buffer concurrently with show_menu). Same race
                     // protection the reboot branches use; paired with
-                    // resume since we're not rebooting.
-                    vTaskSuspend(pollingTask);
-                    if (config->_wifiMode == -1) {
-                        // User control: persist to NVS
-                        WebUI::wifi_mode->setStringValue((char*)"Off");
-                    }
-                    if (config->_oled && config->_oled->_menu) {
-                        config->_oled->_menu->rebuild_settings_menu();
-                    }
-                    // popup_msg shown after rebuild so it returns to the updated menu
-                    if (config->_wifiMode == -1) {
-                        config->_oled->popup_msg("WiFi off");
-                    } else {
-                        config->_oled->popup_msg("WiFi off until restart");
-                    }
-                    vTaskResume(pollingTask);
-                } else if (strcmp(config->_oled->_menu->get_selected()->display_name, "WiFi: Reboot to enable") == 0) {
-                    // Suspend the polling task and flush synchronously
-                    // (see comment in "Turn WiFi ON" branch above).
-                    vTaskSuspend(pollingTask);
-                    config->_oled->popup_msg("Now Rebooting...", 0);
-                    {
-                        SSD1306_I2C* ssd1306 = static_cast<SSD1306_I2C*>(config->_oled->_oled);
-                        if (ssd1306) {
-                            ssd1306->performDisplayUpdate();
+                    // resume since we're not rebooting. The arena lock is
+                    // taken before the suspension (with_poller_suspended).
+                    with_poller_suspended([] {
+                        if (config->_wifiMode == -1) {
+                            // User control: persist to NVS
+                            WebUI::wifi_mode->setStringValue((char*)"Off");
                         }
-                    }
-                    ESP.restart();
-                    while (1) {}
+                        if (config->_oled && config->_oled->_menu) {
+                            config->_oled->_menu->rebuild_settings_menu();
+                        }
+                        // popup_msg shown after rebuild so it returns to the updated menu
+                        if (config->_wifiMode == -1) {
+                            config->_oled->popup_msg("Wi-Fi off");
+                        } else {
+                            config->_oled->popup_msg("Wi-Fi off until restart");
+                        }
+                    });
+                } else if (strcmp(config->_oled->_menu->get_selected()->display_name, kWifiRebootLabel) == 0) {
+                    // Suspend the polling task and flush synchronously
+                    // (see comment in the kWifiOnLabel branch above).
+                    with_poller_suspended([] {
+                        config->_oled->popup_msg("Now Rebooting...", 0);
+                        {
+                            SSD1306_I2C* ssd1306 = static_cast<SSD1306_I2C*>(config->_oled->_oled);
+                            if (ssd1306) {
+                                ssd1306->flushNow();
+                            }
+                        }
+                        ESP.restart();
+                        while (1) {}
+                    });
                 // : completed-file marking toggle. Two labels, one per state.
                 // Update the just-clicked entry's display_name in place rather than
                 // calling rebuild_settings_menu() — the rebuild path resets selection
@@ -2066,6 +2721,26 @@ static void protocol_do_enter() {
                     ListNodeType* sel = config->_oled->_menu->get_selected();
                     free(sel->display_name);
                     sel->display_name = strdup("\xE2\x9C\x93" " Completed files: ON");
+                    config->_oled->refresh_display(true);  // menu-only redraw
+                // : app control toggle. Same in-place relabel as the
+                // completed-files toggle above.
+                } else if (strcmp(config->_oled->_menu->get_selected()->display_name, kAppControlOnLabel) == 0) {
+                    api_v2_enable->setStringValue((char*)"ON");
+                    ListNodeType* sel = config->_oled->_menu->get_selected();
+                    // Replace the label only once the new one exists: a null
+                    // display_name would crash the next strcmp against it.
+                    if (char* label = strdup(kAppControlOffLabel)) {
+                        free(sel->display_name);
+                        sel->display_name = label;
+                    }
+                    config->_oled->refresh_display(true);  // menu-only redraw
+                } else if (strcmp(config->_oled->_menu->get_selected()->display_name, kAppControlOffLabel) == 0) {
+                    api_v2_enable->setStringValue((char*)"OFF");
+                    ListNodeType* sel = config->_oled->_menu->get_selected();
+                    if (char* label = strdup(kAppControlOnLabel)) {
+                        free(sel->display_name);
+                        sel->display_name = label;
+                    }
                     config->_oled->refresh_display(true);  // menu-only redraw
                 } else if (config->_oled->_menu->selected_screensaver_index() >= 0) {
                     config->_oled->_menu->set_screensaver_timeout_index(config->_oled->_menu->selected_screensaver_index());
@@ -2130,13 +2805,19 @@ static void protocol_do_enter() {
                             // ✓ name.
                             log_error("CompletionMark: cannot prepare file to run: " << source_path);
                             config->_oled->popup_msg("Cannot prepare\nfile to run", 3000);
-                        } else if (protocol_home_before_run_if_needed(path_to_open)) {
-                            // Homing started; file auto-runs on completion
-                            // (completed-file set by open_and_register_sd_file).
                         } else {
-                            config->_oled->_menu->set_completed_file_from_recent(); // store run file path
-                            InputFile *infile = new InputFile("sd", path_to_open, WebUI::AuthenticationLevel::LEVEL_ADMIN, allChannels);
-                            allChannels.registration(infile);
+                            JobRec::Admission a;
+                            if (!admit_menu_launch(path_to_open, a)) {
+                                // Refused (busy, an upload): the busy
+                                // popup is up and nothing opens or homes. Put back the
+                                // completion mark resolve_with_strip removed, as legacy
+                                // runFile does .
+                                CompletionMark::restore_after_refused_start(stripped_storage);
+                            } else {
+                                // Homing first if needed (completed-file set by
+                                // protocol_run_pending_file_after_homing), else open now.
+                                execute_menu_launch(path_to_open, a, MenuRunNote::CompletedFromRecent);
+                            }
                         }
                     }
 
@@ -2363,12 +3044,78 @@ NoArgEvent enterEvent { protocol_do_enter };
 // Only mc_reset() is permitted to set rtReset.
 NoArgEvent resetEvent { mc_reset };
 
+// The task protocol_main_loop runs on (third review, F1). protocol_init records
+// it: it is called from setup() on the Arduino loopTask, the task loop() and so
+// protocol_main_loop run on, and it creates event_queue, so no event can be
+// dequeued anywhere before the handle is known. Written once, before
+// start_polling creates the tasks that pump events off this task.
+static TaskHandle_t protocolTask = nullptr;
+
+// True on the protocol task. Unknown (null) counts as on it: nothing can be
+// queued before protocol_init, and a handler that ran in place there would be
+// exactly the behaviour before F1, never a control parked with no drain.
+static bool onProtocolTask() {
+    return protocolTask == nullptr || xTaskGetCurrentTaskHandle() == protocolTask;
+}
+
+// The machine side of a dequeued API control (spec 5.3). The record side
+// (apiCancel, apiPauseRequested before the hold) already ran inside
+// runQueuedControl, against the record as it is now; anything no longer
+// eligible (a resume into an M0, a token of an earlier job, a claim a reset
+// released, a handle whose slot a newer claim holds) has effect None. The
+// machine actions are the functions the realtime events run, called in place:
+// this runs on the protocol task only (dispatchQueuedControl).
+static void protocol_api_control_effect(ApiV2Rules::ControlEffect e) {
+    using ApiV2Rules::ControlEffect;
+    switch (e) {
+        case ControlEffect::ClearPendingRun:
+            protocol_clear_pending_file();  // J15a ended an Accepted record, as protocol_on_homing_failed does
+            break;
+        case ControlEffect::Reset:
+            // The realtime Ctrl-X path (resetEvent runs mc_reset), the one H1
+            // captured on HW85. J16/J19a finish the record there. mc_reset only
+            // raises rtReset; the reset runs later on this task, and its
+            // protocol_reset -> onReset clears the control-effect gate, which
+            // runQueuedControl leaves set after this act (third review, F2).
+            mc_reset();
+            break;
+        case ControlEffect::FeedHold:
+            // A decelerating hold now (sync=false), as M0 and
+            // the soft limit request it. The realtime '!' uses sync=true, which
+            // settles only after every queued planner block has run (H1
+            // reconcile notes section 4).
+            protocol_do_feedhold(reinterpret_cast<void*>(static_cast<intptr_t>(false)));
+            break;
+        case ControlEffect::CycleStart:
+            protocol_do_cycle_start();  // as the realtime cycle start; J14 follows
+            break;
+        case ControlEffect::None:
+            break;
+    }
+}
+
+// The apiControlEvent handler. Second review, B2: runQueuedControl holds the
+// control-effect gate (no admission) from the identity-checked mutation until
+// the act has returned, re-checks the token and state under the guard just
+// before calling it, and clears the gate on every way out, a throw included,
+// except after a Reset effect: mc_reset only raises rtReset, so that gate stands
+// until the reset's onReset clears it (third review, F2).
+// No lock is held across the act. Third review, F1: the event queue is also
+// pumped from other tasks; there dispatchQueuedControl only marks the claim
+// deferred and returns, and protocol_handle_events runs it on this task.
+static void protocol_do_api_control(void* arg) {
+    ApiV2Rules::dispatchQueuedControl(
+        JobRec::instance(), static_cast<int>(reinterpret_cast<intptr_t>(arg)), onProtocolTask(), protocol_api_control_effect);
+}
+ArgEvent apiControlEvent { protocol_do_api_control };
+
 // The problem is that report_realtime_status needs a channel argument
 // Event statusReportEvent { protocol_do_status_report(XXX) };
 
 xQueueHandle event_queue;
 
 void protocol_init() {
+    protocolTask  = xTaskGetCurrentTaskHandle();  // F1: setup() runs on loopTask, as protocol_main_loop
     event_queue   = xQueueCreate(10, sizeof(EventItem));
     message_queue = xQueueCreate(10, sizeof(LogMessage));
     g_last_emitted_token      = nullptr;  //  no stale token across reset
@@ -2383,7 +3130,19 @@ void protocol_send_event(Event* evt, void* arg) {
     EventItem item { evt, arg };
     xQueueSend(event_queue, &item, 0);
 }
+bool protocol_send_event_checked(Event* evt, void* arg) {
+    EventItem item { evt, arg };
+    return xQueueSend(event_queue, &item, 0) == pdTRUE;
+}
 void protocol_handle_events() {
+    // F1: the API controls a pump on another task deferred, oldest first, before
+    // anything dequeued after them. Every protocol-task pass reaches this: the
+    // main loop's protocol_execute_realtime, and every loop on this task that
+    // pumps it (buffer sync, dwell, hold, homing, the hard-limit alarm wait).
+    // Off this task nothing is drained: the pump there only defers.
+    if (JobRec::instance().hasDeferredControls() && onProtocolTask()) {
+        ApiV2Rules::drainDeferredControls(JobRec::instance(), protocol_api_control_effect);
+    }
     EventItem item;
     while (xQueueReceive(event_queue, &item, 0)) {
         //log_debug("event");

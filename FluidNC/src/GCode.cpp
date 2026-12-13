@@ -11,6 +11,7 @@
 #include "Report.h"
 #include "Jog.h"
 #include "Protocol.h"             // protocol_buffer_synchronize
+#include "HoldController.h"       // protocol_do_feedhold (M0 fallback)
 #include "MotionControl.h"        // mc_override_ctrl_update
 #include "Machine/UserOutputs.h"  // setAnalogPercent
 #include "Platform.h"             // WEAK_LINK
@@ -19,6 +20,7 @@
 
 #include "Machine/MachineConfig.h"
 #include "PauseInstruction.h"     //  sanitizer + cache state machine + wire format
+#include "JobRecord.h"            // d3 J13
 #ifdef PAUSESIM
 #    include "../hostsim/host_protocol.h"  // hostsim::g_phase (host simulator only)
 #endif
@@ -92,6 +94,7 @@ static void emit_current_instruction_line() {
 void emit_pause_instruction(const char* text) {
     pause_instruction_set(current_pause_instruction, text);
     if (pause_instruction_active(current_pause_instruction)) {
+        JobRec::instance().onPauseInstruction(current_pause_instruction);  // d3 J13
         emit_current_instruction_line();
     }
 }
@@ -2142,7 +2145,10 @@ Error gc_execute_line(char* line) {
     // [19. Go to predefined position, Set G10, or Set axis offsets ]:
     switch (gc_block.non_modal_command) {
         case NonModal::SetCoordinateData:
-            coords[coord_select]->set(coord_data);
+            // Only the axes in the block change; after a boot read error the
+            // others come from the stored offset (A7), so read back what applied.
+            coords[coord_select]->set(coord_data, axis_words);
+            coords[coord_select]->get(coord_data);
             // Update system coordinate system if currently active.
             if (gc_state.modal.coord_select == coord_select) {
                 copyAxes(gc_state.coord_system, coord_data);
@@ -2310,7 +2316,14 @@ Error gc_execute_line(char* line) {
                 //  Suppress the park retract for the M0 hold ITSELF. Scoped to just
                 // this hold, so a user feedhold landing in the drain above still retracts.
                 sys.programHold = true;
-                protocol_send_event(&feedHoldEvent, false);
+                // The event queue is shared with buttons and realtime commands and a
+                // send to a full queue is dropped. A dropped M0 hold would skip the
+                // pause (the pen change) and leave the job record awaiting an
+                // operator the machine never waited for. This is the protocol task,
+                // where the event would run anyway, so run the hold directly then.
+                if (!protocol_send_event_checked(&feedHoldEvent, (void*)false)) {
+                    protocol_do_feedhold((void*)false);
+                }
                 protocol_execute_realtime();  // Execute suspend.
                 sys.programHold = false;
 #ifdef PAUSESIM

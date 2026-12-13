@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include <atomic>
 #include <filesystem>
 #include <string>
 #include "Driver/localfs.h"
@@ -30,6 +31,6 @@ public:
 private:
     FluidPath(const char* name, const char* fs, std::error_code*);
 
-    static int _refcnt;
+    static std::atomic<int> _refcnt;  // FluidPaths live on several tasks at once
     bool       _isSD = false;
 };

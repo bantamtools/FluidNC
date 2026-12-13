@@ -5,6 +5,11 @@
 #include "SSD1306_I2C.h"
 #include "Driver/sdmmc.h"
 #include "NutsBolts.h"
+#include "FsMutate.h"  // SD mutation wrappers and the mutation reservation (spec 8.3)
+#include "UploadRefusalRules.h"  // backgroundWriteAllowed
+#include "JobRecord.h"        // hasNonTerminal
+#include "System.h"           // sys
+#include <system_error>
 #include <cstdio>
 #include <cstring>
 #include <Esp.h>
@@ -13,17 +18,26 @@
 
 static const char* WIFI_SETUP_PATH = "/sd/wifi_setup.txt";
 
-// Show a persistent OLED message and force display update during boot.
-// Uses popup_msg(s, 0) for persistent semantics (no auto-clear); the
-// explicit performDisplayUpdate flush is required because the polling
-// task hasn't been started yet at boot, so no one else is going to push
-// the buffer for us.
+// Show a persistent OLED message. Uses popup_msg(s, 0) for persistent
+// semantics (no auto-clear). check_wifi_setup_file() runs only on the polling
+// task (CardDetectPin::update, from poll_gpios: no other task polls the pins
+// outside homing, and XModem hands its post-pause poll to it), which is the OLED
+// flusher: when this returns to it, its processDisplayRefresh() sends the frame
+// one bounded page per pass ( D). Only reboot_on_click(), which blocks the
+// polling task, flushes synchronously (flushNow); the other messages can be
+// shown during a job ("machine busy"), where a whole-frame burst is not wanted.
 static void wifi_setup_oled_msg(const char* msg) {
     if (config && config->_oled) {
         config->_oled->popup_msg(std::string(msg), 0);
+    }
+}
+
+// Whole-frame push for a message the polling task will not get back to flush.
+static void wifi_setup_oled_flush_now() {
+    if (config && config->_oled) {
         SSD1306_I2C* ssd1306 = static_cast<SSD1306_I2C*>(config->_oled->_oled);
         if (ssd1306) {
-            ssd1306->performDisplayUpdate();
+            ssd1306->flushNow();
         }
     }
 }
@@ -47,8 +61,10 @@ static void wait_for_button_press() {
 
 // Reboot with OLED feedback
 static void reboot_on_click() {
+    wifi_setup_oled_flush_now();  // the "Click to restart" message: this blocks the poller
     wait_for_button_press();
     wifi_setup_oled_msg("Now Rebooting...");
+    wifi_setup_oled_flush_now();
     ESP.restart();
     while (1) {}
 }
@@ -86,8 +102,11 @@ void check_wifi_setup_file() {
     bool has_hostname = false;
     bool parse_error = false;
     char error_msg[80] = {0};
+    int  line_no   = 0;
+    int  mode_line = 0;
 
     while (fgets(line, sizeof(line), file)) {
+        ++line_no;
         char* trimmed = ws_trim(line);
         if (trimmed[0] == '\0') continue;  // skip blank lines
 
@@ -106,7 +125,8 @@ void check_wifi_setup_file() {
 
         if (strcmp(key, "mode") == 0) {
             strncpy(mode_val, value, sizeof(mode_val) - 1);
-            has_mode = true;
+            has_mode  = true;
+            mode_line = line_no;
         } else if (strcmp(key, "ssid") == 0) {
             strncpy(ssid_val, value, sizeof(ssid_val) - 1);
             has_ssid = true;
@@ -117,7 +137,7 @@ void check_wifi_setup_file() {
             strncpy(hostname_val, value, sizeof(hostname_val) - 1);
             has_hostname = true;
         } else {
-            snprintf(error_msg, sizeof(error_msg), "wifi_setup.txt: unknown key '%s'", key);
+            snprintf(error_msg, sizeof(error_msg), "wifi_setup.txt: unknown key on line %d", line_no);
             parse_error = true;
             break;
         }
@@ -144,7 +164,7 @@ void check_wifi_setup_file() {
 
     if (!is_join && !is_hotspot && !is_off) {
         char msg[80];
-        snprintf(msg, sizeof(msg), "wifi_setup.txt: invalid mode '%s'", mode_val);
+        snprintf(msg, sizeof(msg), "wifi_setup.txt: invalid mode on line %d", mode_line);
         log_error(msg);
         wifi_setup_oled_msg(msg);
         return;
@@ -175,6 +195,14 @@ void check_wifi_setup_file() {
     // --- File parsed successfully ---
 
     bool config_controls_mode = (config->_wifiMode >= 0);
+
+    // Not applied while a job is running (the setters check Idle only, and
+    // Idle moments inside a job are not safe). The file stays for the next insert.
+    if (!UploadRefusalRules::backgroundWriteAllowed(sys.state, JobRec::instance().hasNonTerminal())) {
+        log_warn("wifi_setup.txt: not applied while a job is running; reinsert the card when idle");
+        wifi_setup_oled_msg("wifi_setup.txt not applied: machine busy. Reinsert the card when idle.");
+        return;  // file preserved
+    }
 
     // Write credentials to NVS
     if (is_join) {
@@ -212,38 +240,46 @@ void check_wifi_setup_file() {
     }
 
     if (has_hostname) {
-        WebUI::wifi_hostname->setStringValue(hostname_val);
-        log_info("WiFi hostname set from wifi_setup.txt: " << hostname_val);
+        // Log the value only if the hostname setting's checker accepted it
+        // (letters, digits and '-'), never raw card text.
+        if (WebUI::wifi_hostname->setStringValue(hostname_val) == Error::Ok) {
+            log_info("WiFi hostname set from wifi_setup.txt: " << hostname_val);
+        } else {
+            log_warn("wifi_setup.txt: hostname not accepted");
+        }
     }
 
     // Delete the file
-    if (remove(WIFI_SETUP_PATH) == 0) {
+    std::error_code remove_ec;
+    if (fsmut::remove(WIFI_SETUP_PATH, remove_ec) && !remove_ec) {
         log_info("wifi_setup.txt deleted from SD card");
+    } else if (fsmut::refused(remove_ec)) {
+        log_warn("Failed to delete wifi_setup.txt: pinned for a job or reservations full");  // spec 8.3
     } else {
         log_warn("Failed to delete wifi_setup.txt");
     }
 
     // Special case: mode off and config already has WiFi off
     if (is_off && config->_wifiMode == 0) {
-        wifi_setup_oled_msg("WiFi is already disabled by config.");
+        wifi_setup_oled_msg("Wi-Fi is already disabled by config.");
         return;  // no restart needed
     }
 
     // Show appropriate message and reboot on click
     if (is_off) {
         if (config_controls_mode) {
-            wifi_setup_oled_msg("WiFi off requested, but mode is locked by config. Click to restart.");
+            wifi_setup_oled_msg("Wi-Fi off requested, but mode is locked by config. Click to restart.");
         } else {
-            wifi_setup_oled_msg("WiFi set to off. Click to restart.");
+            wifi_setup_oled_msg("Wi-Fi set to off. Click to restart.");
         }
     } else if (config->_wifiMode == 0) {
-        wifi_setup_oled_msg("WiFi credentials saved. WiFi is disabled by config. Click to restart.");
+        wifi_setup_oled_msg("Wi-Fi credentials saved. Wi-Fi is disabled by config. Click to restart.");
     } else if (config_controls_mode) {
         // Check if credentials match the enforced mode
         bool mode_matches = (is_join && (config->_wifiMode == 1 || config->_wifiMode == 3)) ||
                            (is_hotspot && (config->_wifiMode == 2 || config->_wifiMode == 3));
         if (mode_matches) {
-            wifi_setup_oled_msg("WiFi credentials updated. Click to restart.");
+            wifi_setup_oled_msg("Wi-Fi credentials updated. Click to restart.");
         } else {
             if (is_join) {
                 wifi_setup_oled_msg("STA credentials saved (config uses AP). Click to restart.");
@@ -254,9 +290,9 @@ void check_wifi_setup_file() {
     } else {
         // Config -1, join or hotspot
         if (is_join) {
-            wifi_setup_oled_msg("WiFi network credentials updated. Click to restart.");
+            wifi_setup_oled_msg("Wi-Fi network credentials updated. Click to restart.");
         } else {
-            wifi_setup_oled_msg("WiFi hotspot credentials updated. Click to restart.");
+            wifi_setup_oled_msg("Wi-Fi hotspot credentials updated. Click to restart.");
         }
     }
 

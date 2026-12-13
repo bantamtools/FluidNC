@@ -348,7 +348,7 @@ void OLED::init() {
     // This ensures the logo is actually sent to the OLED hardware
     SSD1306_I2C* ssd1306 = static_cast<SSD1306_I2C*>(_oled);
     if (ssd1306) {
-        ssd1306->performDisplayUpdate();
+        ssd1306->flushNow();
     }
 
     // Pre-render jog mode headers for fast swapping
@@ -465,7 +465,7 @@ void OLED::encoder_update(int16_t enc_diff) {
     if ((abs(enc_diff) != 1) || _enc_scroll_lockout || _download_mode || _popup) return;
 
     // During busy screen: ignore encoder input
-    if (_busy_stage != BusyStage::Off) return;
+    if (_busy.busy()) return;
 
     // Save off the encoder difference for menu scrolling
     _enc_diff = enc_diff;
@@ -608,7 +608,7 @@ void OLED::show_menu() {
     int menu_max_active_entries;
 
     // Don't show menu during Alarm, Run or Hold states
-    if (_busy_stage != BusyStage::Off || _state == "Alarm" || _state == "Run" || _state == "Hold:0" || _state == "Hold:1" || _download_mode || _file_job_running || _popup) {
+    if (_busy.busy() || _state == "Alarm" || _state == "Run" || _state == "Hold:0" || _state == "Hold:1" || _download_mode || _file_job_running || _popup) {
         return;
     }
 
@@ -1189,8 +1189,8 @@ void OLED::show_all(float *axes, bool isMpos, bool *limits) {
     saved_limits = limits;
 
     // Busy screen active — don't draw normal UI.
-    // Rendering handled by updateBusyScreen() in the protocol loop.
-    if (_busy_stage != BusyStage::Off) {
+    // Rendering handled by updateBusyScreen() on the poller.
+    if (_busy.busy()) {
         return;
     }
 
@@ -1226,6 +1226,12 @@ void OLED::show_all(float *axes, bool isMpos, bool *limits) {
             }
         }
 #endif
+        // : a mode change made over the network (pairing, Allow open)
+        // shows on the Settings "Access: ..." row. Rewritten in place, so
+        // a press reading the row is never left with a freed name.
+        if (_menu->is_settings_menu()) {
+            _menu->refresh_access_row();
+        }
         show_state();
         show_file();
         show_menu();
@@ -1560,7 +1566,7 @@ void OLED::refresh_display(bool menu_only) {
     }
 
     // Don't overwrite the busy screen
-    if (_busy_stage != BusyStage::Off) {
+    if (_busy.busy()) {
         return;
     }
 
@@ -1610,9 +1616,29 @@ void OLED::processDisplayRefresh(bool tick_saver) {
         refresh_display();
     }
 
+    // "Pair new device": the window countdown, the six-digit code and the
+    // outcome, refreshed at most every PAIR_TICK_MS while that screen is
+    // current. Menu::pair_tick only try-locks the pair lock (a press on the
+    // protocol task holding it skips this pass) and then takes _flows and the
+    // arena lock in that order (Menu.h). Draw only: the flush below sends it.
+    // While a live window or session is shown (a countdown or a code) the
+    // screensaver is kept off, so the code is never hidden; a result screen
+    // lets it run. Off while a file job runs: the job screen owns the
+    // display then.
+    if (_menu != nullptr && !_file_job_running && _menu->is_pair_window_menu() &&
+        (uint32_t)(now - _last_pair_tick_ms) >= PAIR_TICK_MS) {
+        _last_pair_tick_ms = now;
+        if (_menu->pair_tick()) {
+            saver_wake();
+        }
+    }
+
     // Cast to SSD1306_I2C to access the refresh flag and method
     SSD1306_I2C* ssd1306 = static_cast<SSD1306_I2C*>(_oled);
 
+    // Screensaver stages (Normal -> SoftDim -> Dim -> Saver). The stage change and
+    // the glider step only select what the flusher sends next: the level registers
+    // and the saver frame go out through the bounded flush below, never here.
     if (tick_saver && _saver.due(now)) {
 #ifdef SCREENSAVER_DEV_TIMING
         Screensaver::Timing timing = Screensaver::dev_timing();
@@ -1630,21 +1656,30 @@ void OLED::processDisplayRefresh(bool tick_saver) {
                 _glider.start(Screensaver::make_seed(now, ++_saver_session));
                 _glider.render(s_saver_frame);
                 ssd1306->setPushSource(s_saver_frame);
-                ssd1306->_refresh_needed = true;
             } else if (prev == Screensaver::Stage::Saver) {
                 ssd1306->setPushSource(nullptr);
-                ssd1306->_refresh_needed = true;
             }
         } else if (s == Screensaver::Stage::Saver) {
             ssd1306->markSourcePages(_glider.step_in_frame(s_saver_frame));
-            ssd1306->_refresh_needed = true;
         }
     }
 
-    // Check timing and perform refresh if needed
-    if (ssd1306->_refresh_needed && now >= _next_refresh_ms) {
-        _next_refresh_ms = now + REFRESH_INTERVAL_MS;
-        ssd1306->performDisplayUpdate();
+    //  D: send one bounded slice (at most one dirty page, ~2 ms of I2C)
+    // per call. A new frame starts at most every REFRESH_INTERVAL_MS; the
+    // remaining pages of a frame already under way follow on the next passes
+    // without waiting, so a full frame lands within about 8 passes. A failed
+    // write waits FLUSH_RETRY_MS and is retried here, never with a delay.
+    if ((int32_t)(now - _next_heal_ms) >= 0) {
+        _next_heal_ms = now + HEAL_INTERVAL_MS;
+        ssd1306->refreshOnePage();
+    }
+    if (ssd1306->refreshNeeded() && (ssd1306->midFrame() || (int32_t)(now - _next_refresh_ms) >= 0)) {
+        if (!ssd1306->midFrame()) {
+            _next_refresh_ms = now + REFRESH_INTERVAL_MS;
+        }
+        if (ssd1306->performDisplayUpdate() == oledflush::Outcome::Failed) {
+            _next_refresh_ms = now + FLUSH_RETRY_MS;
+        }
     }
 }
 
@@ -1801,102 +1836,25 @@ void OLED::clear_popup(PopupLevel max_level) {
 }
 
 // --- BusyScreen implementation ---
+// The state machine lives in OledBusy (host-tested). These wrappers supply
+// the clock and the machine state, and do the drawing.
 
 void OLED::busyPing() {
-    // Hot path: Stage2 steady state
-    if (_busy_stage == BusyStage::Stage2) {
-        _busy_cmd_count++;
-        _busy_idle_deadline_ms = millis() + 3000;  // Keep alive
-        return;
-    }
-
-    uint32_t now = millis();
-
-    if (_busy_stage == BusyStage::Off) {
-        if (_busy_cmd_count == 0) {
-            _busy_start_ms = now;
-        }
-        _busy_cmd_count++;
-        _busy_idle_deadline_ms = now + 1500;
-        return;
-    }
-
-    // Stage1: record activity
-    _busy_cmd_count++;
-    _busy_idle_deadline_ms = now + 1500;
+    _busy.ping(millis());
 }
 
 void OLED::setBusy(BusyReason reason) {
-    // Flag-only: do NOT draw here — may be called from WebServer task.
-    // The main loop's updateBusyScreen() will pick this up and draw.
-    _busy_reason = reason;
-    _busy_cmd_count = 1;
-    uint32_t now = millis();
-    _busy_stage_shown_ms = now;
-    _busy_start_ms = now;
-    _busy_idle_deadline_ms = now + 3000;
-    _busy_next_redraw_ms = 0;  // Force immediate redraw on next updateBusyScreen()
-    _busy_stage = BusyStage::Stage2;  // Set stage LAST (volatile, read by other task)
+    // Flag-only: do NOT draw here; may be called from the WebServer task.
+    // The poller's updateBusyScreen() picks this up and draws.
+    _busy.set(reason, millis());
 }
 
 void OLED::clearBusy(BusyReason reason) {
-    if (_busy_stage == BusyStage::Off) return;
-    if (_busy_reason != reason) return;
-
-    if (reason == BusyReason::FileUpload) {
-        // Flag-only: use dedicated cleanup flag (not _busy_reason)
-        // to avoid race with setBusy() which also writes _busy_reason.
-        _busy_cleanup_pending = true;
-        _busy_stage = BusyStage::Off;
-    } else {
-        // Streaming: use idle timeout for graceful exit
-        uint32_t now = millis();
-        uint32_t min_end = _busy_stage_shown_ms + 2000;
-        _busy_idle_deadline_ms = (now >= min_end) ? now : min_end;
-        _busy_cmd_count = 0;
-    }
+    _busy.clear(reason, millis());
 }
 
-void OLED::evaluateBusyTransitions() {
-    uint32_t now = millis();
-
-    if (_busy_stage == BusyStage::Off) {
-        // Enter Stage1 immediately on any external command
-        if (_busy_cmd_count > 0) {
-            _busy_stage = BusyStage::Stage1;
-            _busy_reason = BusyReason::GcodeStreaming;
-            _busy_stage_shown_ms = now;
-            _busy_next_redraw_ms = 0;  // Force immediate redraw
-        }
-        return;
-    }
-
-    // Check for Stage1 → Stage2 promotion
-    if (_busy_stage == BusyStage::Stage1) {
-        uint32_t elapsed = now - _busy_start_ms;
-        if (elapsed >= 5000 && _busy_cmd_count > 1) {
-            _busy_stage = BusyStage::Stage2;
-            _busy_stage_shown_ms = now;
-        }
-    }
-
-    // File uploads don't use idle timeout — only clearBusy() ends them.
-    // Don't exit while machine is still in Run — avoids garbled display
-    // when show_all() renders with Run state before Idle report arrives.
-    if (_busy_reason != BusyReason::FileUpload &&
-        _state != "Run" &&
-        now >= _busy_idle_deadline_ms &&
-        now >= _busy_stage_shown_ms + 1000) {
-        exitBusyScreen();
-    }
-}
-
-void OLED::exitBusyScreen() {
-    _busy_stage = BusyStage::Off;
-    _busy_reason = BusyReason::None;
-    _busy_cmd_count = 0;
-
-    // Full display recovery
+void OLED::restoreAfterBusy() {
+    // Reset display caches so the first normal frame redraws fully.
     clearScreenFast();
     _jog_full_redraw_ms = 0;
     memset(_jog_prev_val, 0, sizeof(_jog_prev_val));
@@ -1905,40 +1863,47 @@ void OLED::exitBusyScreen() {
 }
 
 void OLED::cleanupAfterBusy() {
-    // One-shot: clearBusy() sets _busy_cleanup_pending as a signal.
-    // Using a dedicated flag avoids race with setBusy() writing _busy_reason.
-    if (!_busy_cleanup_pending) return;
-    _busy_cleanup_pending = false;
-
-    _busy_reason = BusyReason::None;
-
-    // Reset display caches so first normal frame redraws fully
-    clearScreenFast();
-    _jog_full_redraw_ms = 0;
-    memset(_jog_prev_val, 0, sizeof(_jog_prev_val));
-    _last_state_width = 0;
-
-    // Force immediate normal display refresh
-    refresh_display();
+    // One-shot: clearBusy() sets a dedicated cleanup flag as the signal.
+    if (!_busy.consumeCleanup()) {
+        return;
+    }
+    restoreAfterBusy();
 }
 
 void OLED::updateBusyScreen() {
-    evaluateBusyTransitions();  // Always evaluate — handles Off→Stage1 transition
-    if (_busy_stage == BusyStage::Off) return;
+    // Always evaluate: it handles the Off -> Stage1 transition. _state is
+    // written by the output task (OLED::write -> parse_status_report), not
+    // this one: both run on core 0 at priority 1 and can preempt each other,
+    // so reading the std::string here is still a (narrower than before ,
+    // when the reader was on core 1) data race. Known, not fixed here.
+    if (_busy.evaluate(millis(), _state == "Run")) {
+        restoreAfterBusy();
+        return;
+    }
+    if (!_busy.busy()) {
+        return;
+    }
 
-    // Throttle content redraw to ~1 Hz
-    uint32_t now = millis();
-    if (now < _busy_next_redraw_ms) return;
-    _busy_next_redraw_ms = now + 1000;
+    // Throttle content redraw to ~1 Hz.
+    if (!_busy.redrawDue(millis())) {
+        return;
+    }
 
     showBusyDisplay();
     _oled->display();
-
-    // Push to I2C immediately — do not rely on polling loop
-    // timing, which is unreliable for cross-task buffer access.
-    // The main loop calls this too, so the screensaver check is left to the
-    // polling task's own processDisplayRefresh() call.
-    processDisplayRefresh(false);
+    //  F2: no flush here. Only the poller task flushes the OLED, except
+    // in the boot, reboot and WiFi-setup paths, which run before it starts or
+    // suspend it first (tests/OledOwnershipTest.cpp pins every flush site).
+    // The poller draws this overlay; it is not the only drawer: the output
+    // task draws the job and post-run screens (OLED::write -> show_all), and
+    // core 1 redraws through refresh_display (cycle stop, mark_completed,
+    // go_to_postrun_menu). None of those does I2C (display() only requests a
+    // flush). The direct push this replaced  existed because the
+    // protocol loop drew the overlay while the poller flushed; with the
+    // overlay's draw and the flush on one task that precondition is gone, and
+    // processDisplayRefresh() sends the frame a bounded page at a time.
+    // (Popups drawn from other tasks are a separate, pre-existing race:
+    // design 2026-10-02 section 5.4.)
 }
 
 void OLED::showBusyDisplay() {
@@ -1946,7 +1911,7 @@ void OLED::showBusyDisplay() {
     _oled->setTextAlignment(TEXT_ALIGN_CENTER);
     int cx = _width / 2;
 
-    if (_busy_reason == BusyReason::FileUpload) {
+    if (_busy.reason() == BusyReason::FileUpload) {
         // Content area only — header pixels preserved in buffer
         clearContentAreaFast();
         clearHeaderWithSeparator();
@@ -1968,7 +1933,7 @@ void OLED::showBusyDisplay() {
 
         _oled->setFont(DejaVu_Sans_10);
         _oled->setTextAlignment(TEXT_ALIGN_CENTER);
-        if (_busy_stage == BusyStage::Stage2) {
+        if (_busy.stage() == BusyStage::Stage2) {
             _oled->drawString(cx, oy + 8, "Under external");
             _oled->drawString(cx, oy + 21, "streaming control");
         } else {
@@ -1993,7 +1958,7 @@ void OLED::showBusyUpload() {
         bytes = xmodem_bytes_received;
         total = 0;  // Unknown until ; File size: sentinel is implemented
     } else {
-        source = "WiFi file upload";
+        source = "Wi-Fi file upload";
         bytes = WebUI::Web_Server::getUploadBytesReceived();
         total = WebUI::Web_Server::getUploadTotalSize();
     }

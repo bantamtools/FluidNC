@@ -601,7 +601,18 @@ namespace WebUI {
             }
             
             // Open the write file on SD
-            DownloadFile *file = new DownloadFile(filename, content_length, allChannels);
+            // The open can throw (FileStream): busy when the file is pinned for a
+            // job, another writer holds it, or the reservation pool is full (spec
+            // 8.3, PR 4 gate R1/R2), a create failure, no card, or out of memory.
+            // This runs on the protocol task (the OLED enter event), where nothing
+            // above catches it, so it fails here like any other open error: the
+            // constructor released whatever it took, and `new` frees its memory.
+            DownloadFile *file = nullptr;
+            try {
+                file = new DownloadFile(filename, content_length, allChannels);
+            } catch (...) {
+                file = nullptr;
+            }
             if (file) {
 
                 int bytes_read = 0;

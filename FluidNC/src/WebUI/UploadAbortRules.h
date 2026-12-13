@@ -15,10 +15,4 @@ namespace WebUI {
     // and kept by END. There is nothing to remove; marking the upload FAILED
     // would make the next unrelated v1 request report "Upload failed".
     inline bool v1AbortFollowsEnd(bool fileOpen) { return !fileOpen; }
-
-    // /updatefw: ABORTED after Update.end(true) succeeded (the Updater is
-    // disarmed and the new image is already the boot image) must keep the
-    // SUCCESSFUL status, so the client is told the truth and the device
-    // restarts into the new firmware .
-    inline bool updateAbortFollowsSuccess(bool updateSucceeded, bool updaterArmed) { return updateSucceeded && !updaterArmed; }
 }

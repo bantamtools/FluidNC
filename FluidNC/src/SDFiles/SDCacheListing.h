@@ -21,6 +21,10 @@
 
 #include "src/SDFiles/SDFileTable.h"
 
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
 namespace sdfiles {
 
 // Maps a SortMode to its wire token (one token per order; never ambiguous).
@@ -40,6 +44,50 @@ public:
 // subtree), then a terminator line. No heap allocation in the walk. The caller
 // MUST hold table.mutex() across the call.
 void serializeMenuCache(const SDFileTable& table, ListingSink& sink);
+
+// The serializer's line buffer: the longest listing line plus its NUL.
+constexpr size_t kMaxListingLineLen = kMaxNameLen + 64;
+// The capacity a window buffer needs for a byte budget: the budget, plus one
+// line that starts under it and ends over it, plus its '\n'.
+constexpr size_t kListingWindowCapacity(size_t budget) {
+    return budget + kMaxListingLineLen + 1;
+}
+
+// Where a windowed listing stands: the phase, the table revision it started
+// from, and the pre-order walk's stack. Small (a few hundred bytes), kept by
+// the caller between windows, so each window continues where the last one
+// stopped: no re-walk.
+struct ListingCursor {
+    enum class Phase : uint8_t { Header, Body, End, Done };
+    // A directory's children are one run of the sorted index
+    // (SDFileTable::childRange): pos is the next index position, end one past
+    // the last. Each row is then one indexAt(), with no search.
+    struct Frame {
+        uint16_t pos;
+        uint16_t end;
+    };
+    Phase    phase    = Phase::Header;
+    uint32_t revision = 0;
+    int      sp       = 0;
+    Frame    stack[kMaxDepth + 2];
+};
+
+enum class WindowResult {
+    More,     // a window was appended; call again
+    Done,     // the window holding SDCACHE-END was appended
+    Changed,  // the table changed since the listing began: nothing appended
+};
+
+// One window of the listing, for a sender that must not hold the arena lock
+// while it writes to a socket (WebServer /sdmenu): the next lines from
+// `cursor`, each with '\n', appended to `out` until this window holds
+// `budget` bytes or more (at least one line when any remain). Allocates
+// nothing beyond `out` (none when `out` has kListingWindowCapacity(budget)
+// reserved). The caller MUST hold table.mutex() across each call, and may
+// release it between calls; if the table's revision moved in between, the
+// call appends nothing and returns Changed, and the listing must be
+// abandoned (the lines already sent belong to another state of the table).
+WindowResult serializeMenuCacheWindow(const SDFileTable& table, ListingCursor& cursor, size_t budget, std::string& out);
 
 // Streams the well-formed empty listing (n=0). Used when no SD-menu arena is
 // available (no OLED / legacy backend). Matches serializeMenuCache() on an empty,

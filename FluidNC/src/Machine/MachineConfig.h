@@ -122,6 +122,7 @@ namespace Machine {
         std::string _board = "None";
         std::string _name  = "None";
         std::string _meta  = "";
+        std::string _profileId;  // d3 4.4 (B3): d5 profile_id, "" when absent
         MachineType _machine_type = MachineType::Default;
 #if 1
         static MachineConfig*& instance() {

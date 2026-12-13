@@ -27,12 +27,6 @@ namespace WebUI {
 #    include <WiFi.h>
 #    include "Driver/localfs.h"
 #    include <ESPmDNS.h>
-// ArduinoOTA is compiled out unless ENABLE_ARDUINO_OTA is defined (RAM fix pass B:
-// no client uses it, and leaving the library unlinked drops its static buffer
-// and global object, about 1.7 KB of internal RAM).
-#    ifdef ENABLE_ARDUINO_OTA
-#        include <ArduinoOTA.h>
-#    endif
 #    include "WebSettings.h"
 
 // ( r4) global instrumentation flag (defined in Protocol.cpp)
@@ -51,48 +45,6 @@ namespace WebUI {
             return false;
         }
 
-#    ifdef ENABLE_ARDUINO_OTA
-        ArduinoOTA
-            .onStart([]() {
-                const char* type;
-                if (ArduinoOTA.getCommand() == U_FLASH) {
-                    type = "sketch";
-                } else {
-                    type = "filesystem";
-                    localfs_unmount();
-                }
-                log_info("Start OTA updating " << type);
-            })
-            .onEnd([]() { log_info("End OTA"); })
-            .onProgress([](unsigned int progress, unsigned int total) { log_info("OTA Progress: " << (progress / (total / 100)) << "%"); })
-            .onError([](ota_error_t error) {
-                const char* errorName;
-                switch (error) {
-                    case OTA_AUTH_ERROR:
-                        errorName = "Auth Failed";
-                        break;
-                    case OTA_BEGIN_ERROR:
-                        errorName = "Begin Failed";
-                        break;
-                    case OTA_CONNECT_ERROR:
-                        errorName = "Connect Failed";
-                        break;
-                    case OTA_RECEIVE_ERROR:
-                        errorName = "Receive Failed";
-                        break;
-                    case OTA_END_ERROR:
-                        errorName = "End Failed";
-                        break;
-                    default:
-                        errorName = "Unknown";
-                        break;
-                }
-
-                log_info("OTA Error(" << error << "):" << errorName);
-            });
-        log_info("Starting OTA service");
-        ArduinoOTA.begin();
-#    endif
         //no need in AP mode
         if (WiFi.getMode() == WIFI_STA) {
             //start mDns
@@ -123,11 +75,6 @@ namespace WebUI {
         notificationsService.end();
         telnetServer.end();
         webServer.end();
-
-#    ifdef ENABLE_ARDUINO_OTA
-        //stop OTA
-        ArduinoOTA.end();
-#    endif
     }
 
     void WiFiServices::handle() {
@@ -141,10 +88,7 @@ namespace WebUI {
             }
         }
         // ( r4) mark which service the poller is in, to pin where wifi_config.handle parks.
-#    ifdef ENABLE_ARDUINO_OTA
-        ::g_wifi_svc = 1;
-        ArduinoOTA.handle();
-#    endif
+        ::g_wifi_svc = 1;  // 1 = unused, was OTA (kept so diagnostic dumps stay comparable)
         ::g_wifi_svc = 2;
         webServer.handle();
         ::g_wifi_svc = 3;

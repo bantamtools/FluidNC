@@ -38,67 +38,93 @@ void serializeEmptyMenuCache(ListingSink& sink) {
     sink.line("SDCACHE-END n=0");
 }
 
+// The next listing line into buf (cap >= kMaxListingLineLen), advancing the
+// cursor; false once SDCACHE-END has been produced. Header, then the sorted
+// pre-order walk (each directory line followed by its subtree; childAt()
+// yields a directory's children in the table's sort order), then the END line.
+// No heap: depth is bounded by kMaxDepth, so the cursor's stack is bounded.
+static bool nextLine(const SDFileTable& table, ListingCursor& c, char* buf, size_t cap) {
+    using Phase = ListingCursor::Phase;
+    switch (c.phase) {
+        case Phase::Header:
+            snprintf(buf, cap, "SDCACHE-BEGIN n=%u sort=%s complete=%d", static_cast<unsigned>(table.liveCount()),
+                     sortToken(table.sortMode()), table.scanComplete() ? 1 : 0);
+            c.revision = table.revision();
+            c.sp       = 0;
+            {
+                uint16_t first = 0, count = 0;
+                table.childRange(kRootParent, first, count);
+                c.stack[0] = { first, static_cast<uint16_t>(first + count) };
+            }
+            c.phase = Phase::Body;
+            return true;
+        case Phase::Body:
+            while (c.sp >= 0) {
+                ListingCursor::Frame& f = c.stack[c.sp];
+                if (f.pos >= f.end) {
+                    --c.sp;
+                    continue;
+                }
+                const EntryId id = table.indexAt(f.pos++);
+
+                const bool dir = table.isDir(id);
+
+                // type | class | depth | basename
+                char* p = buf;
+                *p++    = dir ? 'D' : 'F';
+                *p++    = '|';
+                *p++    = dir ? '-' : classChar(table.fileClass(id));
+                *p++    = '|';
+                p += snprintf(p, 8, "%d", c.sp);  // depth == current stack level
+                *p++ = '|';
+
+                // Real on-disk basename: re-prepend the completion prefix when set.
+                if (!dir && table.isCompleted(id)) {
+                    memcpy(p, kCompletionPrefix, kCompletionPrefixLen);  // UTF-8 checkmark
+                    p += kCompletionPrefixLen;
+                }
+                table.copyName(id, p, cap - static_cast<size_t>(p - buf));
+
+                if (dir && c.sp + 1 <= static_cast<int>(kMaxDepth)) {
+                    uint16_t first = 0, count = 0;
+                    table.childRange(id, first, count);
+                    ++c.sp;
+                    c.stack[c.sp] = { first, static_cast<uint16_t>(first + count) };
+                }
+                return true;
+            }
+            c.phase = Phase::End;
+            [[fallthrough]];
+        case Phase::End:
+            snprintf(buf, cap, "SDCACHE-END n=%u", static_cast<unsigned>(table.liveCount()));
+            c.phase = Phase::Done;
+            return true;
+        case Phase::Done:
+            break;
+    }
+    return false;
+}
+
 void serializeMenuCache(const SDFileTable& table, ListingSink& sink) {
     // One reusable on-stack line buffer: type|class|depth| + checkmark + name.
-    // Sized for the longest possible name plus the fixed prefix and the header.
-    char buf[kMaxNameLen + 64];
-
-    snprintf(buf, sizeof(buf), "SDCACHE-BEGIN n=%u sort=%s complete=%d",
-             static_cast<unsigned>(table.liveCount()), sortToken(table.sortMode()),
-             table.scanComplete() ? 1 : 0);
-    sink.line(buf);
-
-    // Iterative pre-order DFS over the sorted tree using a fixed on-stack stack.
-    // No heap: depth is bounded by kMaxDepth, so the stack array is bounded too.
-    // childAt() yields each directory's children in the table's sort order, so the
-    // emission is sorted pre-order (each directory line followed by its subtree).
-    struct Frame {
-        EntryId dir;
-        size_t  next;
-        size_t  count;
-    };
-    Frame  stack[kMaxDepth + 2];
-    int    sp     = 0;
-    stack[0]      = { kRootParent, 0, table.childCount(kRootParent) };
-
-    while (sp >= 0) {
-        Frame& f = stack[sp];
-        if (f.next >= f.count) {
-            --sp;
-            continue;
-        }
-        EntryId id = table.childAt(f.dir, f.next++);
-        if (id == kInvalidEntry) {
-            continue;  // defensive: index changed under us
-        }
-
-        const bool dir = table.isDir(id);
-
-        // type | class | depth | basename
-        char* p = buf;
-        *p++    = dir ? 'D' : 'F';
-        *p++    = '|';
-        *p++    = dir ? '-' : classChar(table.fileClass(id));
-        *p++    = '|';
-        p += snprintf(p, 8, "%d", sp);  // depth == current stack level
-        *p++ = '|';
-
-        // Real on-disk basename: re-prepend the completion prefix when set.
-        if (!dir && table.isCompleted(id)) {
-            memcpy(p, kCompletionPrefix, kCompletionPrefixLen);  // UTF-8 checkmark
-            p += kCompletionPrefixLen;
-        }
-        table.copyName(id, p, sizeof(buf) - static_cast<size_t>(p - buf));
+    char          buf[kMaxListingLineLen];
+    ListingCursor c;
+    while (nextLine(table, c, buf, sizeof(buf))) {
         sink.line(buf);
-
-        if (dir && sp + 1 <= static_cast<int>(kMaxDepth)) {
-            stack[++sp] = { id, 0, table.childCount(id) };
-        }
     }
+}
 
-    snprintf(buf, sizeof(buf), "SDCACHE-END n=%u",
-             static_cast<unsigned>(table.liveCount()));
-    sink.line(buf);
+WindowResult serializeMenuCacheWindow(const SDFileTable& table, ListingCursor& cursor, size_t budget, std::string& out) {
+    if (cursor.phase != ListingCursor::Phase::Header && table.revision() != cursor.revision) {
+        return WindowResult::Changed;
+    }
+    char         buf[kMaxListingLineLen];
+    const size_t start = out.size();
+    while (out.size() - start < budget && nextLine(table, cursor, buf, sizeof(buf))) {
+        out += buf;
+        out += '\n';
+    }
+    return cursor.phase == ListingCursor::Phase::Done ? WindowResult::Done : WindowResult::More;
 }
 
 }  // namespace sdfiles

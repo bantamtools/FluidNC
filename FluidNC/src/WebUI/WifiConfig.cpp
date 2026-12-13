@@ -4,6 +4,7 @@
 #include "WifiConfig.h"
 
 #include "../Settings.h"
+#include "../Pairing/ResetRules.h"
 #include "../Machine/MachineConfig.h"
 #include <sstream>
 #include <iomanip>
@@ -28,7 +29,6 @@ WebUI::WiFiConfig wifi_config  __attribute__((init_priority(109))) ;
 #    include "Driver/localfs.h"
 #    include <cstring>
 
-#    include <esp_ota_ops.h>
 #    include <esp_timer.h>
 #    include "../OLED.h"
 #    include "../SSD1306_I2C.h"
@@ -183,15 +183,6 @@ namespace WebUI {
         log_to(out, "Sleep mode: ", (WiFi.getSleep() ? "Modem" : "None"));
         int mode = WiFi.getMode();
         if (mode != WIFI_MODE_NULL) {
-            //Is OTA available ?
-            size_t flashsize = 0;
-            if (esp_ota_get_running_partition()) {
-                const esp_partition_t* partition = esp_ota_get_next_update_partition(NULL);
-                if (partition) {
-                    flashsize = partition->size;
-                }
-            }
-            log_to(out, "Available Size for update: ", formatBytes(flashsize));
             log_to(out, "Available Size for LocalFS: ", formatBytes(localfs_size()));
             log_to(out, "Web port: ", webServer.port());
             log_to(out, "Data port: ", telnetServer.port());
@@ -673,7 +664,7 @@ namespace WebUI {
             config->_oled->popup_msg(std::string(msg), 0);
             SSD1306_I2C* ssd1306 = static_cast<SSD1306_I2C*>(config->_oled->_oled);
             if (ssd1306) {
-                ssd1306->performDisplayUpdate();
+                ssd1306->flushNow();
             }
         }
     }
@@ -742,7 +733,7 @@ namespace WebUI {
             // Update OLED with dot spinner
             {
                 char oled_buf[40];
-                snprintf(oled_buf, sizeof(oled_buf), "Joining WiFi network%.*s", (int)dot, "....");
+                snprintf(oled_buf, sizeof(oled_buf), "Joining Wi-Fi network%.*s", (int)dot, "....");
                 wifi_oled_status(oled_buf);
             }
             log_info(msg);
@@ -883,7 +874,7 @@ namespace WebUI {
         WiFi.softAPConfig(ip, ip, mask);
 
         //Start AP
-        wifi_oled_status("Starting WiFi hotspot...");
+        wifi_oled_status("Starting Wi-Fi hotspot...");
         wifi_breadcrumb("AP: softAP");
         if (WiFi.softAP(SSID, (strlen(password) > 0) ? password : NULL, channel)) {
             log_info("AP started");
@@ -920,7 +911,7 @@ namespace WebUI {
 
             // Stop user-facing WiFi services before disconnecting the
             // radio.  Services that own LwIP sockets (SSDP, HTTP and
-            // WebSocket, telnet, OTA) close them in their end() methods.
+            // WebSocket, telnet) close them in their end() methods.
             // lwip_close drains any RX packets still queued on the socket
             // via pbuf_free, which on ESP-IDF calls back into the WiFi
             // driver to release the underlying RX buffer (zero-copy
@@ -1067,15 +1058,12 @@ namespace WebUI {
     /**
      * Reset ESP
      */
-    void WiFiConfig::reset_settings() {
+    void WiFiConfig::reset_settings(bool channelIsLocal) {
         bool error = false;
         // XXX this is probably wrong for YAML land.
         // We might want this function to go away.
-        for (Setting* s : Setting::List) {
-            if (s->getDescription()) {
-                s->setDefault();
-            }
-        }
+        Pairing::ResetRules::resetWords(
+            channelIsLocal, Setting::List, [](Setting* s) { return s->getDescription() != nullptr; }, [](Setting* s) { s->setDefault(); });
         // TODO commit the changes and check that for errors
         if (error) {
             log_info("WiFi reset error");

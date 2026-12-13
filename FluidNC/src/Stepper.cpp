@@ -838,4 +838,7 @@ uint32_t Stepper::debug_zero_step_segments = 0;
 const st_prep_t& Stepper::debug_prep() {
     return prep;
 }
+bool Stepper::debug_is_idle() {
+    return st.exec_segment == NULL && segment_buffer_head == segment_buffer_tail;
+}
 #endif

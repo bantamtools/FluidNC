@@ -410,7 +410,8 @@ GCUpdatePos mc_probe_cycle(float* target, plan_line_data_t* pl_data, bool away, 
                 }
             }
             log_info("Probe offset applied:");
-            coords[gc_state.modal.coord_select]->set(coord_data);  // save it
+            coords[gc_state.modal.coord_select]->set(coord_data, offsetAxis);  // save it: only that axis changed
+            coords[gc_state.modal.coord_select]->get(coord_data);              // what applied (A7)
             copyAxes(gc_state.coord_system, coord_data);
             report_wco_counter = 0;
         }

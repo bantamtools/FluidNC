@@ -7,12 +7,14 @@
 
 #include "Types.h"
 
+#include <functional>
 #include <string>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include "Config.h"
 #include "WebUI/Authentication.h"
 #include "InputFile.h"
+#include "JobLaunch.h"  // JobLaunch::Result
 #include "Flashing.h"
 #ifdef USE_SDMMC
 #include "Driver/sdmmc.h"
@@ -88,7 +90,7 @@ extern char              g_poll_chan[24];     // ( r3) channel whose pollLine th
 extern volatile uint32_t g_bcast_slow_ms;     //  worst per-leaf broadcast write
 extern char              g_bcast_slow_leaf[24];
 extern volatile uint32_t g_bcast_slow_count;
-extern volatile uint8_t  g_wifi_svc;          // ( r4) WiFi service the wifi_task is in: 1=OTA 2=web 3=telnet 4=rss 0=none
+extern volatile uint8_t  g_wifi_svc;          // ( r4) WiFi service the wifi_task is in: 1=unused 2=web 3=telnet 4=rss 0=none
 extern volatile uint8_t  g_out_netwrite;      // ( r4) wifi_task parked in a network leaf send (drainTx): 1=ws 2=telnet 0=none
 
 // RC servo calibration functions
@@ -114,7 +116,7 @@ enum class ExecAlarm : uint8_t {
 //  Deterministic open of an SD file that was queued to run after an
 // auto-home. Set by the file-run handlers; consumed by Homing::done; the
 // failure/clear hooks discard a pending path so a later $H can't run it.
-void protocol_set_pending_file(const std::string& path);
+void protocol_set_pending_file(const std::string& path, const JobRec::Admission& a);
 void protocol_clear_pending_file();
 void protocol_run_pending_file_after_homing();   // call from Homing::done after _homed
 void protocol_on_homing_failed();                 // call from Homing::fail
@@ -123,7 +125,36 @@ void protocol_on_homing_failed();                 // call from Homing::fail
 // Run Again/Next/Latest, Studio/serial $SD/Run). Returns true if it started a
 // homing cycle and stashed sdPath to auto-run on completion (caller must NOT
 // open the file itself); false if the caller should open immediately.
-bool protocol_home_before_run_if_needed(const char* sdPath);
+// `a` is the launcher's admission: the post-homing open executes it (spec 5.1).
+bool protocol_home_before_run_if_needed(const char* sdPath, const JobRec::Admission& a);
+
+// execute(handle) for every file launcher (spec 5.1): open `path` (leading
+// slash added) on `fs` as the job admitted as `a`, only through
+// JobLaunch::execute. Opened: the file was started and registered. Stale: the
+// handle was retired (reset, later admission, API cancel); nothing was opened
+// or the opened file was discarded with no side effects, and the launcher
+// reports nothing. OpenFailed: J4 (or J5 when after_homing) ended the record;
+// openErr is the open's error (FsFailedMount for a missing card, InvalidValue
+// for an empty path). OpenFailed also covers the execute-time check (spec 8.4):
+// an API start's media generation or size changed since admission, nothing
+// was opened, J4 or J5 ended the record, and openErr is FsFailedOpenFile.
+// OpenFailed also covers a throw from startJob() or
+// registration after J3 (Task 22b): J8 ended the record, the file was deleted
+// (its teardown ended), and openErr is FsFailedOpenFile.
+// The path pin of a launch (spec 8.3): the canonical VFS path ("/sd/...",
+// "/littlefs/...") of the file protocol_execute_job_file(fs, path) opens. The
+// one place an admitted path is canonicalised; every launcher passes it to
+// admit/apiAccept, which pin it only when it is on the SD card. Allocates: call
+// it before the admission, never inside a critical section.
+std::string protocol_job_pin_path(const char* fs, const char* path);
+
+JobLaunch::Result protocol_execute_job_file(const char*                fs,
+                                            const char*                path,
+                                            WebUI::AuthenticationLevel auth_level,
+                                            Channel&                   out,
+                                            const JobRec::Admission&   a,
+                                            bool                       after_homing,
+                                            Error&                     openErr);
 
 extern volatile ExecAlarm rtAlarm;  // Global realtime executor variable for setting various alarms.
 
@@ -155,6 +186,11 @@ extern NoArgEvent sleepEvent;
 extern NoArgEvent resetEvent;
 extern NoArgEvent debugEvent;
 extern NoArgEvent enterEvent;
+// An API pause, resume or cancel (spec 5.3). arg = the JobRec control handle
+// (slot and claim generation, JobRec::controlHandle). Runs on the protocol
+// task: revalidates against the current record (ApiV2Rules::runQueuedControl)
+// and acts only if the control is still eligible.
+extern ArgEvent apiControlEvent;
 
 // extern NoArgEvent statusReportEvent;
 
@@ -169,12 +205,23 @@ extern bool pollingPaused;
 extern TaskHandle_t pollingTask;
 extern TaskHandle_t wifiTask;
 
+// Runs fn with the polling task suspended. The SD arena lock is taken BEFORE
+// the suspension and released after the resume (Pairing::ScopedSuspend), so
+// the poller is never suspended while it holds that lock for a draw; the
+// resume runs even when fn throws. For OLED menu edits from the protocol
+// task. Requires config->_oled->_menu and pollingTask. Do not nest: FreeRTOS
+// suspensions are not counted.
+void with_poller_suspended(const std::function<void()>& fn);
+
 struct EventItem {
     Event* event;
     void*  arg;
 };
 
 void protocol_send_event(Event*, void* arg = 0);
+// As protocol_send_event (no wait), but reports whether the item was queued:
+// false when the event queue is full.
+bool protocol_send_event_checked(Event* evt, void* arg);
 void protocol_handle_events();
 
 inline void protocol_send_event(Event* evt, int arg) {
@@ -197,6 +244,13 @@ void send_line(Channel& channel, const char* message, bool droppable);
 void send_line(Channel& channel, const std::string* message, bool droppable);
 void send_line(Channel& channel, const std::string& message, bool droppable);
 
+// Lines the output queue dropped since boot (OutputQueueRules.h): a full queue
+// drops a droppable line at once and any other line after its bounded wait.
+uint32_t output_messages_dropped();
+
 void drain_messages();
 
 extern uint32_t heapLowWater;
+// HTTP requests dropped, or uploads failed, because an allocation ran out of
+// memory and was caught (, R1a/R1b; WebUI/WebServer.cpp). $Heap reports it.
+extern uint32_t g_http_oom;

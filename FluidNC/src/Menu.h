@@ -3,15 +3,77 @@
 #include "List.h"
 #include "SDFiles/SDFileTable.h"
 #include "SDFiles/SDBrowser.h"
+#include "Pairing/PairMenuText.h"  // the pure "Pair new device" screen model
+#include <mutex>
 #include <string>
+#include <vector>
 
 extern const char* git_info_short;
+
+// : Settings menu labels of the app control toggle (Menu.cpp builds the
+// entry, Protocol.cpp acts on the press). The label is the action offered.
+inline constexpr const char* kAppControlOnLabel  = "Turn App Control ON";
+inline constexpr const char* kAppControlOffLabel = "Turn App Control OFF";
+
+// Wi-Fi items under Settings (Menu.cpp builds them, Protocol.cpp acts on the
+// press). The label is the action offered.
+inline constexpr const char* kWifiOnLabel     = "Turn Wi-Fi ON";
+inline constexpr const char* kWifiOffLabel    = "Turn Wi-Fi OFF";
+inline constexpr const char* kWifiRebootLabel = "Wi-Fi: Reboot to enable";
+inline constexpr const char* kWifiStatusLabel = "Wi-Fi Status";
+
+// Pairing items under Settings (Menu.cpp builds them, Protocol.cpp acts on the
+// press). Hidden when the config forces Wi-Fi off, like App Control.
+inline constexpr const char* kPairNewDeviceLabel = "Pair new device";
+inline constexpr const char* kPairedDevicesLabel = "Paired devices";
+inline constexpr const char* kForgetAllLabel     = "Forget all devices";
+inline constexpr const char* kAllowOpenLabel     = "Allow open network access";
+// Rows of the pairing confirm menu.
+inline constexpr const char* kPairCancelLabel         = "Cancel";
+inline constexpr const char* kPairForgetConfirmLabel  = "Yes, forget it";
+inline constexpr const char* kPairForgetAllConfirm    = "Yes, forget all";
+inline constexpr const char* kPairAllowOpenConfirm    = "Yes, allow open access";
+
+enum class PairAction { None, ForgetOne, ForgetAll, AllowOpen };
+// A row of the pairing confirm menu, by position: Cancel is the first row,
+// the action is the last, and the rows between are text (a device name is
+// user text and may equal any label).
+enum class PairConfirmRow { None, Cancel, Text, Action };
 
 class Menu : public List {
 
 private:
 
-    ListType *_main_menu, *_files_menu, *_jogging_menu, *_rss_menu, *_settings_menu, *_version_menu, *_run_menu, *_postrun_menu, *_current_menu, *_firmware_menu, *_config_menu, *_confirm_menu, *_homing_choice_menu, *_wifi_info_menu, *_next_file_ordering_menu, *_screensaver_menu;
+    ListType *_main_menu, *_files_menu, *_jogging_menu, *_rss_menu, *_settings_menu, *_version_menu, *_run_menu, *_postrun_menu, *_current_menu, *_firmware_menu, *_config_menu, *_confirm_menu, *_homing_choice_menu, *_wifi_info_menu, *_next_file_ordering_menu, *_screensaver_menu, *_paired_menu, *_pair_confirm_menu, *_pair_window_menu;
+    // The Paired devices rows as they were listed (index 0 of the menu is Back).
+    std::vector<std::string> _paired_ids, _paired_labels;
+    PairAction               _pair_action = PairAction::None;
+    // The Settings "Access: ..." row , or nullptr when it is not
+    // listed. Allocated at the longer label's length so refresh_access_row()
+    // can rewrite it in place: a mode change made over the network (pairing,
+    // Allow open) shows without rebuilding the list under a press.
+    ListNodeType*            _access_row = nullptr;
+    // "ID xxxx xxxx" for Wi-Fi Status , or empty. Read from the
+    // Service in build_settings_menu (never on the polling task, which must
+    // not take the Service's lock; see pair_lock()), since
+    // rebuild_wifi_status also runs on the polling task. The kid changes
+    // only at a factory reset, which restarts.
+    std::string              _plotter_id;
+    std::string              _pair_target_id;
+    // "Pair new device". The rows' roles as last shown (the press acts on a
+    // row by position, never by its text); the outcome kept from
+    // CodeFlow::takeOutcome until the user presses OK; the last view of the
+    // flow; and the screen they were built into, reused on every tick so a
+    // countdown allocates nothing. All guarded by _pair_lock (see
+    // pair_lock()).
+    std::vector<Pairing::MenuText::PairRowRole> _pair_roles;
+    Pairing::MenuText::Outcome                  _pair_outcome;
+    Pairing::CodeFlow::View                     _pair_view {};
+    Pairing::MenuText::Screen                   _pair_screen;
+    // The live session whose screen was last shown (all zero with none):
+    // Confirm and Reject act only on it (CodeFlow::confirm(now, id)).
+    Pairing::Nonce16                            _pair_shown_id {};
+    std::mutex                                  _pair_lock;
     sdfiles::SDFileTable _sd_table;
     sdfiles::SDBrowser _sd_browser;
     bool               _sd_browse_active = false;
@@ -123,6 +185,70 @@ public:
     bool is_full_width();
     void rebuild();
     void rebuild_settings_menu();
+
+    // Pairing (Settings). The paired list is rebuilt from the Service each
+    // time it is opened; a device row is chosen by position, then confirmed.
+    bool       is_paired_menu() const { return _current_menu == _paired_menu; }
+    bool       is_pair_confirm_menu() const { return _current_menu == _pair_confirm_menu; }
+    // Rebuilds the paired list and shows it. False when out of memory: the
+    // previous list (rows, IDs and labels together) and the current menu are
+    // left as they were.
+    bool       open_paired_menu();
+    // Index into the listed devices of the selected row, or -1 (Back, the
+    // empty-list row, or not in the paired menu).
+    int        paired_selected_index();
+    void       open_pair_confirm(PairAction action, int deviceIndex = -1);
+    PairConfirmRow pair_confirm_selected_row();
+    // Rewrites the Settings "Access: ..." row when the mode changed. Polling
+    // task only (OLED::show_all): it is the only task that draws the row.
+    void       refresh_access_row();
+    PairAction pair_action() const { return _pair_action; }
+    const std::string& pair_target() const { return _pair_target_id; }
+    // Leave the confirm: back to the (rebuilt) paired list after a forget of
+    // one device, else to Settings.
+    void       close_pair_confirm();
+
+    // "Pair new device" (Settings). Threading: the screen is refreshed by
+    // pair_tick() on the polling task (OLED::processDisplayRefresh, every
+    // 250 ms while the screen is current), and edited by the presses on the
+    // protocol task (protocol_pairing_press). Both follow one lock order:
+    //   pair_lock(), then the Service's _flows (pair_read, released before
+    //   anything else), then the SD arena lock (show_pair_screen; the menu
+    //   draw takes it too).
+    // The tick only try-locks pair_lock() and never suspends a task. A press
+    // takes pair_lock() and the arena lock BEFORE it suspends the polling
+    // task, so the poller is never suspended holding either, and never calls
+    // the Service while the poller is suspended or the arena lock is held.
+    bool       is_pair_window_menu() const { return _current_menu == _pair_window_menu; }
+    std::mutex& pair_lock() { return _pair_lock; }
+    // The polling task's refresh. Skipped when a press holds pair_lock().
+    // Returns whether the shown screen keeps the screensaver off (a live
+    // window or session); false when skipped.
+    bool       pair_tick();
+    // Under pair_lock(), with no other lock held and the polling task
+    // running: reads view(now) and, when none is kept, takeOutcome (in that
+    // order: takeOutcome does not apply deadlines) through withBook.
+    void       pair_read();
+    // Under pair_lock(): build the screen from the last read and show it.
+    void       pair_show();
+    // Under pair_lock(): open the pair screen from Settings, with the
+    // default row selected.
+    void       open_pair_window_menu();
+    // Under pair_lock(): leave the pair screen for Settings.
+    void       close_pair_window_menu();
+    void       clear_pair_outcome() { _pair_outcome = Pairing::MenuText::Outcome {}; }
+    // Whether the last read has anything to show besides "Pairing closed".
+    bool       pair_has_screen() const { return _pair_outcome.present || _pair_view.windowOpen || _pair_view.live; }
+    // Show `s` on the pair screen. When its roles equal the shown roles the
+    // existing rows' texts are rewritten in place and the selection is kept;
+    // otherwise the rows are rebuilt and defaultRow is selected. Draws only
+    // what changed. Takes the arena lock (recursive).
+    void       show_pair_screen(const Pairing::MenuText::Screen& s);
+    // The selected row's role (as an int), by position; -1 when the pair
+    // screen is not current or no row is selected.
+    int        pair_selected_role();
+    // Under pair_lock(): the session id of the screen last shown.
+    const Pairing::Nonce16& pair_shown_session() const { return _pair_shown_id; }
 
     // : persist the new ordering and update the indicator
     // (leading "✓ " vs "  ") on each entry of _next_file_ordering_menu

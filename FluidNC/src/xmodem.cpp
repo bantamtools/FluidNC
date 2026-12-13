@@ -315,6 +315,14 @@ int xmodemTransmit(Channel* serial, FileStream* infile) {
                 _outbyte(CAN);
                 flushinput();
                 return -4; /* xmit error */
+            } else if (infile->readFailed()) {
+                // A removed card or a read error, not the end of the file
+                // (T14 review): cancel rather than end a truncated transfer.
+                _outbyte(CAN);
+                _outbyte(CAN);
+                _outbyte(CAN);
+                flushinput();
+                return -6; /* SD read error */
             } else {
                 for (retry = 0; retry < 10; ++retry) {
                     _outbyte(EOT);

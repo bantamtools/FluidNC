@@ -66,7 +66,8 @@ SDFileTable::SDFileTable(SDFileTable&& o) noexcept
       _entryCount(o._entryCount),
       _indexCount(o._indexCount),
       _sortMode(o._sortMode),
-      _scanComplete(o._scanComplete) {}
+      _scanComplete(o._scanComplete),
+      _revision(o._revision) {}
 
 SDFileTable& SDFileTable::operator=(SDFileTable&& o) noexcept {
     if (this != &o) {
@@ -80,12 +81,14 @@ SDFileTable& SDFileTable::operator=(SDFileTable&& o) noexcept {
         _indexCount   = o._indexCount;
         _sortMode     = o._sortMode;
         _scanComplete = o._scanComplete;
+        _revision     = (_revision > o._revision ? _revision : o._revision) + 1;  // never a revision a reader of either saw
         // _mutex is left as-is; this table keeps its own.
     }
     return *this;
 }
 
 void SDFileTable::reset() {
+    ++_revision;
     _arenaUsed    = 0;
     _entryCount   = 0;
     _indexCount   = 0;
@@ -107,6 +110,7 @@ const SDFileTable::Header* SDFileTable::headerAt(EntryId id) const {
 
 EntryId SDFileTable::addEntry(EntryId parent, FileClass cls, bool isDir, uint32_t mtime,
                               const char* rawName) {
+    ++_revision;
     bool        completed = false;
     const char* canon     = stripCompletion(rawName, completed);
     size_t      nameLen   = std::strlen(canon);
@@ -131,12 +135,14 @@ EntryId SDFileTable::addEntry(EntryId parent, FileClass cls, bool isDir, uint32_
 }
 
 bool SDFileTable::removeEntry(EntryId id) {
+    ++_revision;
     if (id >= _entryCount) return false;
     headerAt(id)->flags &= ~kLive;
     return true;
 }
 
 void SDFileTable::removeSubtree(EntryId dir) {
+    ++_revision;
     if (dir >= _entryCount) return;
     // Tombstone an entry only if `dir` is on its parent chain (dir itself included).
     // This reaps exactly dir's descendants, never unrelated orphans left by a direct
@@ -158,6 +164,7 @@ void SDFileTable::removeSubtree(EntryId dir) {
     }
 }
 EntryId SDFileTable::renameEntry(EntryId id, const char* newRawName) {
+    ++_revision;
     if (id >= _entryCount) return kInvalidEntry;
     Header*   h     = headerAt(id);
     EntryId   par   = h->parent;
@@ -174,6 +181,7 @@ EntryId SDFileTable::renameEntry(EntryId id, const char* newRawName) {
     return nw;
 }
 void SDFileTable::setCompleted(EntryId id, bool completed) {
+    ++_revision;
     Header* h = headerAt(id);
     if (completed) {
         h->flags |= kCompleted;
@@ -182,6 +190,7 @@ void SDFileTable::setCompleted(EntryId id, bool completed) {
     }
 }
 void SDFileTable::rebuildIndex(SortMode mode) {
+    ++_revision;
     _sortMode   = mode;
 
     // Recompute the per-directory transitive content mask. Clear bits 5-7 on every live
@@ -229,6 +238,15 @@ size_t SDFileTable::childCount(EntryId dir) const {
     return n;
 }
 
+void SDFileTable::childRange(EntryId dir, uint16_t& first, uint16_t& count) const {
+    const EntryId* b  = _index.get();
+    const EntryId* e  = b + _indexCount;
+    auto           lo = std::lower_bound(b, e, dir, [this](EntryId id, EntryId d) { return parent(id) < d; });
+    auto           hi = std::upper_bound(lo, e, dir, [this](EntryId d, EntryId id) { return d < parent(id); });
+    first             = static_cast<uint16_t>(lo - b);
+    count             = static_cast<uint16_t>(hi - lo);
+}
+
 EntryId SDFileTable::childAt(EntryId dir, size_t i) const {
     size_t seen = 0;
     for (uint16_t k = 0; k < _indexCount; ++k) {
@@ -261,6 +279,7 @@ EntryId SDFileTable::nextIncompleteFile(EntryId dir, EntryId after) const {
     return kInvalidEntry;
 }
 void SDFileTable::compact() {
+    ++_revision;
     // Pass 1: identify tombstoned entries before memmoves overwrite their positions.
     // Mark them with a sentinel offset (high bit set; real offsets fit in 23 bits for
     // any arena <= 8 MiB, and production arenas are at most ~32 kB).

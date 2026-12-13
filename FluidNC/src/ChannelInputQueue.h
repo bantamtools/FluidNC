@@ -8,8 +8,9 @@
 // Why: libstdc++'s std::deque default constructor allocates its map (8 pointers) plus
 // one 512 B node, so a std::queue<uint8_t> member cost every Channel ~560 B of heap even
 // if it never queued a byte -- and most never do: every FileStream/InputFile (each job
-// file, each upload) is a Channel. Under low heap that constructor was also where
-// std::bad_alloc escaped during a Wi-Fi file upload . Here a
+// file, each upload, each $CD config dump) is a Channel. Under low heap that
+// constructor was also where std::bad_alloc escaped during a Wi-Fi file upload (,
+// including POST /api/v2/files). Here a
 // never-pushed queue holds only a null pointer and reads as empty without allocating.
 //
 // Header-only and std-only on purpose, so host tests can exercise it without dragging

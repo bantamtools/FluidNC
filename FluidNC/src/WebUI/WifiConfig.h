@@ -24,7 +24,7 @@ namespace WebUI {
         static bool begin() { return false; }
         static void end() {}
         static void reset() {}
-        static void reset_settings() {}
+        static void reset_settings(bool channelIsLocal) {}
         static void handle() {}
         static bool isOn() { return false; }
         static bool sta_got_ip() { return false; }
@@ -108,7 +108,7 @@ namespace WebUI {
         static bool    begin();
         static void    end();
         static void    handle();
-        static void    reset_settings();
+        static void    reset_settings(bool channelIsLocal);
         static bool    isOn();
 
         // ( Stage 2) WiFi-service lifecycle is owned by the wifi_task (it is the

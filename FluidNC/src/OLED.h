@@ -6,6 +6,7 @@
 #include "SSD1306_I2C.h"
 #include "Limits.h"
 #include "Menu.h"
+#include "OledBusy.h"  // BusyReason, BusyStage, the busy-overlay state machine
 #include "Screensaver.h"
 
 #include <string>
@@ -28,18 +29,6 @@ enum class JogState : uint8_t {
     Idle = 0,   // Not jogging
     Scrolling,  // Scrolling to jog value with encoder
     Jogging,    // Performing the jog command
-};
-
-enum class BusyReason : uint8_t {
-    None = 0,
-    FileUpload,       // WiFi WebUI upload or USB xmodem
-    GcodeStreaming,   // Auto-detected external gcode commands
-};
-
-enum class BusyStage : uint8_t {
-    Off = 0,
-    Stage1,   // Initial detection — "External Control"
-    Stage2,   // Sustained activity confirmed
 };
 
 class OLED : public Channel, public Configuration::Configurable {
@@ -112,22 +101,26 @@ private: // AIDAN
     PopupLevel _popup_level = PopupLevel::Normal;  // priority of the popup on screen
     uint32_t   _popup_seq   = 0;                   // see popup_seq()
 
-    // BusyScreen state machine
-    volatile BusyReason _busy_reason = BusyReason::None;  // volatile: written by WebServer task
-    volatile BusyStage  _busy_stage = BusyStage::Off;     // volatile: written by WebServer task
-    uint32_t   _busy_next_check_ms = 0;
-    uint32_t   _busy_idle_deadline_ms = 0;
-    uint32_t   _busy_stage_shown_ms = 0;
-    int        _busy_cmd_count = 0;
-    uint32_t   _busy_start_ms = 0;        // When first command in current busy cycle arrived
-    uint32_t   _busy_next_redraw_ms = 0;  // Throttle for periodic content refresh
-    volatile bool _busy_cleanup_pending = false;  // Set by clearBusy(), consumed by cleanupAfterBusy()
+    // BusyScreen state machine (: atomic fields, see OledBusy.h for which
+    // task writes what)
+    OledBusy _busy;
 
     bool _pause_requested = false;  // Tracks if pause has been requested
     
-    // Display refresh timing
+    // Display refresh timing. Poller only ( F2: the poller is the single
+    // OLED flusher during normal operation).
     uint32_t _next_refresh_ms = 0;
-    static constexpr uint32_t REFRESH_INTERVAL_MS = 50;  // 20 Hz
+    static constexpr uint32_t REFRESH_INTERVAL_MS = 50;    // 20 Hz frame starts
+    static constexpr uint32_t FLUSH_RETRY_MS      = 100;  // after a failed I2C write
+    // One unchanged page is re-sent per interval, so the whole panel is
+    // repainted every 8 s (the flush otherwise sends only changed pages).
+    uint32_t _next_heal_ms = 0;
+    static constexpr uint32_t HEAL_INTERVAL_MS    = 1000;
+    // "Pair new device": when the pair screen last refreshed (Menu::pair_tick).
+    // Poller only. Compared as an unsigned elapsed time, so a value left
+    // stale for longer than the signed horizon never suppresses the tick.
+    uint32_t _last_pair_tick_ms = 0;
+    static constexpr uint32_t PAIR_TICK_MS        = 250;
 
     // Pre-rendered header buffers for jog mode
     uint8_t jogModeHeader[256];        // "Jog mode" cached
@@ -236,8 +229,10 @@ public:
 
     void init();
     void refresh_display(bool menu_only = false);
-    // Processes deferred display updates. tick_saver runs the screensaver check; only
-    // the polling task's direct calls pass true, so the check has a single caller.
+    // Processes deferred display updates: the screensaver check (when tick_saver)
+    // and one bounded flush slice. Polling task only ( F2: it is the single
+    // OLED flusher), so the screensaver check has a single caller. A caller that
+    // must not advance the screensaver passes false.
     void processDisplayRefresh(bool tick_saver = true);
     void clear();
     void popup_msg(const std::string& msg, int dly = 2000, bool preserve_header = true,
@@ -287,19 +282,24 @@ public:
     void process_clear_command();                    // Handle CLEAR based on current state
 
     // BusyScreen API
-    void busyPing();                      // Called per external gcode command (fast path)
+    void busyPing();                      // Called per external gcode command (fast path, protocol loop)
     void setBusy(BusyReason reason);      // Explicit busy start (uploads)
     void clearBusy(BusyReason reason);    // Explicit busy end (uploads)
-    bool isBusy() { return _busy_stage != BusyStage::Off; }
-    void updateBusyScreen();              // Periodic content refresh (called from protocol loop)
-    void cleanupAfterBusy();              // One-shot cleanup after busy ends
+    bool isBusy() { return _busy.busy(); }
+    void updateBusyScreen();              // Transitions + 1 Hz content redraw (poller only,  F2)
+    void cleanupAfterBusy();              // One-shot cleanup after busy ends (poller only)
 
 	// add method to assert _oled->buffer[-1] == 0x40;
 	void printBufferControl(){
 		// uint32_t = (char*)_oled->&buffer[-1]
 	}
 
-    OLEDDisplay* _oled;
+    // True only after init() created the display driver. afterParse allocates
+    // an OLED on every machine, so a non-null config->_oled does not mean a
+    // screen exists; the pairing code flow needs one to show the code.
+    bool isUsable() const { return _oled != nullptr; }
+
+    OLEDDisplay* _oled = nullptr;
     Menu* _menu = new Menu();
 
     // Configurable
@@ -348,8 +348,7 @@ private:
     // BusyScreen private helpers
     void showBusyDisplay();               // Render the busy screen content
     void showBusyUpload();                // Render upload progress page
-    void evaluateBusyTransitions();       // Stage transition logic (called from display loop)
-    void exitBusyScreen();                // Full cleanup and recovery
+    void restoreAfterBusy();              // Full display recovery after the overlay ends
 
     // Elapsed-time commit, invoked from set_file_job_running() on true->false transition.
     void commit_elapsed_time();

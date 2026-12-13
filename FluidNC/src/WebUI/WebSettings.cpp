@@ -21,6 +21,9 @@
 #include "../InputFile.h"  // InputFile
 #include "../CompletionMark.h"  // : strip-on-start helper
 #include "../SDMenuEvents.h"    // sd_files_added/_removed/_renamed
+#include "../FsMutate.h"        // SD mutation wrappers and the mutation reservation (spec 8.3)
+#include "../LocalOnlyRules.h"  // refuseCardRead, refuseRename
+#include "Driver/localfs.h"      // canonicalPath: copyFile's write scope
 #include "../SDFiles/SDCacheListing.h"   // serializeMenuCache()
 #include <mutex>                         // std::lock_guard, std::recursive_mutex
 #include <string>                        // std::string
@@ -28,11 +31,16 @@
 #include "Commands.h"  // COMMANDS::restart_MCU();
 #include "WifiConfig.h"
 #include "../Protocol.h"  //  protocol_set_pending_file
+#include "../JobRecord.h"  // d3 J1/J4 hooks
+#include "../PendingFileRun.h"  // clearIf: the launch guard's unwind (final review, I1)
+#include "../UploadRefusalRules.h"  // backgroundWriteAllowed
+#include "../System.h"            // sys
 
 #include "src/HashFS.h"
 #include "src/SHA256Hex.h"  // ESP222 SD/Checksum: streaming SHA-256 of an uploaded file
 
 #include <cstring>
+#include <new>  // std::bad_alloc: the pin path of a run (PR 4 gate, R5)
 #include <filesystem>
 #include <sstream>
 #include <iomanip>
@@ -194,6 +202,7 @@ namespace WebUI {
 
         //to save time in decoding `?`
         s << " # axis:" << config->_axes->_numberAxis;
+        s << " # proto:2";  // d3 spec 4.2: maximum /api version
         return Error::Ok;
     }
 
@@ -213,7 +222,20 @@ namespace WebUI {
         return Error::Ok;
     }
 
+    // A LocalFS (SoC flash) write must not run while a job runs. These
+    // commands also need Idle or Alarm (their WebCommand checker).
+    static bool localFsBusy(Channel& out) {
+        if (UploadRefusalRules::backgroundWriteAllowed(sys.state, JobRec::instance().hasNonTerminal())) {
+            return false;
+        }
+        log_to(out, "Busy: a job is running");
+        return true;
+    }
+
     static Error formatLocalFS(char* parameter, AuthenticationLevel auth_level, Channel& out) {  // ESP710
+        if (localFsBusy(out)) {
+            return Error::AnotherInterfaceBusy;
+        }
         if (localfs_format(parameter)) {
             return Error::FsFailedFormat;
         }
@@ -298,6 +320,7 @@ namespace WebUI {
         log_to(out, "Poll phase: ", g_poll_phase);          //  which polling_loop call is active when frozen
         log_to(out, "Slow broadcast leaf: ", g_bcast_slow_leaf);
         log_to(out, "Slow broadcast ms: ", g_bcast_slow_ms);
+        log_to(out, "Output lines dropped: ", output_messages_dropped());  // full output queue (OutputQueueRules.h)
 
         // Round baudRate to nearest 100 because ESP32 can say e.g. 115201
         //        log_to(out, "Baud rate: ", ((Uart0.baud / 100) * 100));
@@ -375,6 +398,11 @@ namespace WebUI {
         std::string path(parameter);
         if (path[0] != '/') {
             path = "/" + path;
+        }
+        // Before any open: a network channel cannot read card contents (ESP221).
+        if (LocalOnlyRules::refuseCardRead(out.isLocal(), canonicalPath(path.c_str(), fs).c_str())) {
+            log_error_to(out, "Card files can be read only over USB.");
+            return Error::AuthenticationFailed;
         }
 
         try {
@@ -527,9 +555,9 @@ namespace WebUI {
         return Error::Ok;
     }
 
-    static Error runFile(const char* fs, char* parameter,
-                         AuthenticationLevel auth_level, Channel& out) {
-        Error err;
+    // The checks every file run makes before admission, and the  strip.
+    // Sets path_to_open (the stripped path, or `parameter`) on Error::Ok.
+    static Error prepareRun(const char* fs, char* parameter, Channel& out, std::string& stripped_storage, const char*& path_to_open) {
         if (sys.state == State::Alarm || sys.state == State::ConfigAlarm) {
             log_to(out, "Alarm");
             return Error::IdleError;
@@ -539,9 +567,17 @@ namespace WebUI {
             return Error::IdleError;
         }
 
+        // A run needs a file name. An empty one used to reach admission: the
+        // job record was created, and on an unhomed machine the homing-before-run
+        // then finished with nothing to open and nothing to end the record, so
+        // every later start and upload was refused until a reset.
+        if (parameter == nullptr || parameter[0] == '\0') {
+            log_to(out, "Missing file name!");
+            return Error::InvalidValue;
+        }
+
         // : strip completion prefix at action layer (SD only).
-        std::string stripped_storage;
-        const char* path_to_open = parameter;
+        path_to_open = parameter;
         if (strcmp(fs, "sd") == 0) {
             path_to_open = CompletionMark::resolve_with_strip(
                 parameter, stripped_storage);
@@ -553,28 +589,108 @@ namespace WebUI {
                 return Error::FsFailedRenameFile;
             }
         }
+        return Error::Ok;
+    }
 
+    // execute(handle) for an admitted run (spec 5.1): home first if needed
+    // (SD only), else open now through JobLaunch::execute.
+    static Error runAdmitted(const char* fs, const char* path_to_open,
+                             AuthenticationLevel auth_level, Channel& out, const JobRec::Admission& a) {
         // Auto-home before running if unhomed. Restricted to fs=="sd"
         // because the deterministic post-homing open
-        // (protocol_run_pending_file_after_homing -> open_and_register_sd_file)
-        // hardcodes the SD filesystem when reopening the stashed path —
-        // a LocalFS path stashed via PendingFileRun would reopen against
-        // SD, finding the wrong file. LocalFS callers take the
-        // immediate-open path.
-        if (strcmp(fs, "sd") == 0 && protocol_home_before_run_if_needed(path_to_open)) {
+        // (protocol_run_pending_file_after_homing) hardcodes the SD
+        // filesystem when reopening the stashed path — a LocalFS path
+        // stashed via PendingFileRun would reopen against SD, finding the
+        // wrong file. LocalFS callers take the immediate-open path.
+        if (strcmp(fs, "sd") == 0 && protocol_home_before_run_if_needed(path_to_open, a)) {
             return Error::Ok;
         }
 
         // Immediate-open path — homed, can't home, EggBot, or LocalFS.
-        // openFile() handles empty-parameter validation, leading-slash
-        // normalization, and try/catch around the InputFile constructor.
-        InputFile* theFile;
-        if ((err = openFile(fs, const_cast<char*>(path_to_open),
-                            auth_level, out, theFile)) != Error::Ok) {
+        Error openErr;
+        switch (protocol_execute_job_file(fs, path_to_open, auth_level, out, a, false, openErr)) {
+            case JobLaunch::Result::Opened:
+            case JobLaunch::Result::Stale:  // a reset or a newer admission retired it: report nothing
+                return Error::Ok;
+            case JobLaunch::Result::OpenFailed:  // d3 J4, made by execute
+                break;
+        }
+        if (openErr == Error::InvalidValue) {
+            log_to(out, "Missing file name!");
+        } else if (openErr == Error::FsFailedMount) {
+            log_to(out, "SD card not present or failed to mount");
+        }
+        return openErr;
+    }
+
+    // $SD/Run, [ESP220] and LocalFS [ESP700]: admit (Origin::Legacy), then execute.
+    Error runFile(const char* fs, char* parameter,
+                         AuthenticationLevel auth_level, Channel& out) {
+        std::string stripped_storage;
+        const char* path_to_open = nullptr;
+        Error       err          = prepareRun(fs, parameter, out, stripped_storage, path_to_open);
+        if (err != Error::Ok) {
             return err;
         }
-        allChannels.registration(theFile);
-        return Error::Ok;
+        JobRec::Admission a;
+        // The machine state is read at the admit call. A refusal (not Idle, a
+        // job admitted or active, or an upload holding the card, spec 5.6) is
+        // the same Busy reply as above.
+        // Spec 8.3: the file stays pinned until execute opens it (an SD file only; LocalFS
+        // pins nothing). A writer holding a reservation on it refuses the run as Busy.
+        // The pin path is freed before the run (PR 4 gate, R5), and out of memory while
+        // building it refuses the run with the same Busy error, before any admission;
+        // the handler only sets a flag, and the refusal cannot throw (a literal line,
+        // queued as a pointer with no heap, inside a try that swallows any exception).
+        JobRec::AdmitResult r;
+        {
+            std::string pin;
+            bool        oom = false;
+            try {
+                pin = protocol_job_pin_path(fs, path_to_open);
+            } catch (const std::bad_alloc&) {
+                oom = true;
+            }
+            if (oom) {
+                try {
+                    send_line(out, "[MSG:WARN: Cannot run: out of memory]", true);
+                } catch (...) {}
+                CompletionMark::restore_after_refused_start(stripped_storage);  // 
+                return Error::IdleError;
+            }
+            r = JobRec::instance().admit(JobRec::Origin::Legacy, path_to_open, sys.state == State::Idle, a, JobRec::kNoMediaGen, pin.c_str());  // d3 J1
+        }
+        if (r != JobRec::AdmitResult::Admitted) {
+            if (r == JobRec::AdmitResult::UploadReserved) {
+                log_info("Cannot run " << path_to_open << ": an upload is in progress");
+            } else if (r == JobRec::AdmitResult::MutationReserved) {
+                log_info("Cannot run " << path_to_open << ": the file is being changed");
+            }
+            CompletionMark::restore_after_refused_start(stripped_storage);  // 
+            log_to(out, "Busy");
+            return Error::IdleError;
+        }
+        // Final review, I1: from here to the open, an unwind ends this admission (J4, or J5
+        // once homing started) and clears the post-homing run it armed.
+        JobLaunch::UnwindGuard unwind(JobRec::instance(), a, PendingFileRun::clearIf);
+        return runAdmitted(fs, path_to_open, auth_level, out, a);
+    }
+
+    // The API start (ApiV2 handleStart): apiAccept already admitted the job,
+    // so this executes its handle and never re-admits (spec 5.1).
+    Error runFile(const char* fs, char* parameter,
+                  AuthenticationLevel auth_level, Channel& out, const JobRec::Admission& admitted) {
+        // Final review, I1: apiAccept already admitted it; any unwind before the open (the
+        // strip, a log line, the pending-run path) ends the admission. Only to the open: a
+        // throw in the reply after runFile returned leaves a launched job alone.
+        JobLaunch::UnwindGuard unwind(JobRec::instance(), admitted, PendingFileRun::clearIf);
+        std::string stripped_storage;
+        const char* path_to_open = nullptr;
+        Error       err          = prepareRun(fs, parameter, out, stripped_storage, path_to_open);
+        if (err != Error::Ok) {
+            return err;
+        }
+        return runAdmitted(fs, path_to_open, auth_level, out, admitted);
     }
 
     static Error runSDFile(char* parameter, AuthenticationLevel auth_level, Channel& out) {  // ESP220
@@ -600,13 +716,21 @@ namespace WebUI {
             return Error::FsFileNotFound;
         }
         if (isDir) {
-            stdfs::remove_all(fpath, ec);
+            fsmut::remove_all(fpath, ec);
+            if (fsmut::refused(ec)) {
+                log_to(out, "Busy");  // spec 8.3: a file beneath it is pinned for a job, or reservations are full
+                return Error::AnotherInterfaceBusy;
+            }
             if (ec) {
                 log_to(out, "Delete Directory failed: ", ec.message());
                 return Error::FsFailedDelDir;
             }
         } else {
-            stdfs::remove(fpath, ec);
+            fsmut::remove(fpath, ec);
+            if (fsmut::refused(ec)) {
+                log_to(out, "Busy");  // spec 8.3: the file is pinned for a job or reservations are full
+                return Error::AnotherInterfaceBusy;
+            }
             if (ec) {
                 log_to(out, "Delete File failed: ", ec.message());
                 return Error::FsFailedDelFile;
@@ -626,6 +750,9 @@ namespace WebUI {
     }
 
     static Error deleteLocalFile(char* parameter, AuthenticationLevel auth_level, Channel& out) {
+        if (localFsBusy(out)) {
+            return Error::AnotherInterfaceBusy;
+        }
         return deleteObject(localfsName, parameter, out);
     }
 
@@ -654,20 +781,43 @@ namespace WebUI {
         // `iter` directly (NOT a range-for, whose hidden iterator copy has its
         // own _M_pending so disable_recursion_pending() would be a no-op).
         const auto endIter = stdfs::recursive_directory_iterator {};
+        int        skipped = 0;
         while (iter != endIter) {
             const auto&       dir_entry = *iter;
             const std::string fn        = dir_entry.path().filename().string();
             const bool        hidden    = !fn.empty() && fn[0] == '.';
+            // Nothing here may throw: this runs on the protocol task (USB) or the
+            // Wi-Fi task (telnet, web command) with no handler above it, and an
+            // exception ends in abort(). An entry that cannot be stat'ed (a name
+            // FatFs cannot convert reads back as "?", stat fails with EINVAL) is
+            // left out of the listing.
+            std::error_code entryEc;
             if (hidden) {
                 iter.disable_recursion_pending();  // don't descend into it
-            } else if (dir_entry.is_directory()) {
-                log_to(out, "[DIR:", std::string(iter.depth(), ' ').c_str() << dir_entry.path().filename());
             } else {
-                log_to(out,
-                       "[FILE: ",
-                       std::string(iter.depth(), ' ').c_str() << dir_entry.path().filename() << "|SIZE:" << dir_entry.file_size());
+                const bool isDir = dir_entry.is_directory(entryEc);
+                uintmax_t  size  = 0;
+                if (!entryEc && !isDir) {
+                    size = dir_entry.file_size(entryEc);
+                }
+                if (entryEc) {
+                    ++skipped;
+                    iter.disable_recursion_pending();
+                } else if (isDir) {
+                    log_to(out, "[DIR:", std::string(iter.depth(), ' ').c_str() << dir_entry.path().filename());
+                } else {
+                    log_to(out, "[FILE: ", std::string(iter.depth(), ' ').c_str() << dir_entry.path().filename() << "|SIZE:" << size);
+                }
             }
-            ++iter;  // matches the original range-for's throwing-increment semantics
+            std::error_code stepEc;
+            iter.increment(stepEc);
+            if (stepEc) {
+                log_to(out, "Error: ", stepEc.message());
+                break;
+            }
+        }
+        if (skipped) {
+            log_to(out, "[MSG:WARN: ", skipped << " entries could not be read and are not listed");
         }
         auto space = stdfs::space(fpath, ec);
         if (ec) {
@@ -720,22 +870,35 @@ namespace WebUI {
         }
         const char* ipath = parameter;
         *opath++          = '\0';
+        // Before any open or rename: no network move between card and flash.
+        if (LocalOnlyRules::refuseRename(out.isLocal(), canonicalPath(ipath, fs).c_str(), canonicalPath(opath, fs).c_str())) {
+            log_error_to(out, "Card files can be read only over USB.");
+            return Error::AuthenticationFailed;
+        }
         try {
-            FluidPath inPath { ipath, fs };
-            FluidPath outPath { opath, fs };
-            std::filesystem::rename(inPath, outPath);
+            FluidPath       inPath { ipath, fs };
+            FluidPath       outPath { opath, fs };
+            std::error_code ec;
+            fsmut::rename(inPath, outPath, ec);  // spec 8.3: both endpoints reserved
+            if (fsmut::refused(ec)) {
+                log_to(out, "Busy");  // an endpoint is pinned for a job or reservations are full
+                return Error::AnotherInterfaceBusy;
+            }
+            if (ec) {
+                log_error_to(out, "Cannot rename " << ipath << " to " << opath << ": " << ec.message());
+                return Error::FsFailedRenameFile;
+            }
             // Incremental SD menu refresh . Helper
             // no-ops on /localfs/ paths; for /sd/ does
             // remove(old) + remove(new) + add(new) on the cache,
             // or falls back to full rescan for directory rename.
             sd_files_renamed(inPath.c_str(), outPath.c_str());
-        } catch (const Error err) {
+        } catch (const std::filesystem::filesystem_error&) {
+            // FluidPath throws this when the SD card is inaccessible. Nothing
+            // above this command catches it.
             log_error_to(out, "Cannot rename " << ipath << " to " << opath);
             return Error::FsFailedRenameFile;
-        } catch (const std::filesystem::filesystem_error&) {
-            // FluidPath throws this when the SD card is inaccessible, and
-            // std::filesystem::rename throws it on failure (e.g. a missing source).
-            // Nothing above this command catches it.
+        } catch (const Error err) {
             log_error_to(out, "Cannot rename " << ipath << " to " << opath);
             return Error::FsFailedRenameFile;
         }
@@ -745,21 +908,43 @@ namespace WebUI {
         return renameObject(sdName, parameter, auth_level, out);
     }
     static Error renameLocalObject(char* parameter, AuthenticationLevel auth_level, Channel& out) {
+        if (localFsBusy(out)) {
+            return Error::AnotherInterfaceBusy;
+        }
         return renameObject(localfsName, parameter, auth_level, out);
     }
 
     static Error copyFile(const char* ipath, const char* opath, Channel& out) {  // No ESP command
         std::filesystem::path filepath;
         try {
-            FileStream outFile { opath, "w" };
+            // PR 4 gate R1: the target is reserved from before the open until the
+            // output stream is closed (declared first, released last), so no job
+            // is admitted to it and no other writer touches it mid-copy.
+            fsmut::WriteScope scope(canonicalPath(opath, "").c_str());
+            if (!scope.ok()) {
+                log_to(out, "Busy");  // spec 8.3: the target is pinned for a job, being changed, or reservations are full
+                return Error::AnotherInterfaceBusy;
+            }
+            FileStream outFile { opath, "w", scope, "" };
             FileStream inFile { ipath, "r" };
             uint8_t    buf[512];
             size_t     len;
+            bool       wrote = true;
             while ((len = inFile.read(buf, 512)) > 0) {
-                outFile.write(buf, len);
+                wrote = wrote && outFile.write(buf, len) == len;
+            }
+            // A removed card or a read error ends the loop like EOF does; a
+            // truncated copy is a failure, not a success (T14 review).
+            if (inFile.readFailed() || !wrote) {
+                log_error_to(out, "Cannot copy " << ipath << " to " << opath);
+                return inFile.readFailed() ? Error::FsFailedRead : Error::FsFailedCreateFile;
             }
             filepath = outFile.fpath();
         } catch (const Error err) {
+            if (err == Error::AnotherInterfaceBusy) {  // spec 8.3: the target is pinned for a job (FileStream)
+                log_to(out, "Busy");
+                return err;
+            }
             log_error("Cannot create file " << opath);
             return Error::FsFailedCreateFile;
         }
@@ -778,7 +963,11 @@ namespace WebUI {
             }
 
             if (outDir.hasTail()) {
-                stdfs::create_directory(outDir, ec);
+                fsmut::create_directory(outDir, ec);
+                if (fsmut::refused(ec)) {
+                    log_to(out, "Busy");
+                    return Error::AnotherInterfaceBusy;
+                }
                 if (ec) {
                     log_error_to(out, "Cannot create " << oDir);
                     return Error::FsFailedOpenDir;
@@ -828,9 +1017,15 @@ namespace WebUI {
         return copyDir("/localfs", "/sd/localfs", out);
     }
     static Error restoreLocalFS(char* parameter, AuthenticationLevel auth_level, Channel& out) {  // No ESP command
+        if (localFsBusy(out)) {
+            return Error::AnotherInterfaceBusy;
+        }
         return copyDir("/sd/localfs", "/localfs", out);
     }
     static Error migrateLocalFS(char* parameter, AuthenticationLevel auth_level, Channel& out) {  // No ESP command
+        if (localFsBusy(out)) {
+            return Error::AnotherInterfaceBusy;
+        }
         const char* newfs = parameter && *parameter ? parameter : "littlefs";
         if (strcmp(newfs, localfsName) == 0) {
             log_error("localfs format is already " << newfs);
@@ -963,9 +1158,9 @@ namespace WebUI {
         // updated synchronously. (WiFi-ON always reboots, which refreshes everything.)
         if (config && config->_oled && config->_oled->_menu && pollingTask &&
             xTaskGetCurrentTaskHandle() != wifiTask) {
-            vTaskSuspend(pollingTask);
-            config->_oled->_menu->rebuild_settings_menu();
-            vTaskResume(pollingTask);
+            // Arena lock before the suspension (with_poller_suspended): the
+            // poller may hold it mid-draw.
+            with_poller_suspended([] { config->_oled->_menu->rebuild_settings_menu(); });
         }
 
         log_to(out, config->_wifiMode == -1 ? "WiFi off" : "WiFi off until restart");
@@ -1048,8 +1243,8 @@ namespace WebUI {
         new WebCommand("path", WEBCMD, WU, NULL, "LocalFS/Delete", deleteLocalFile);
         new WebCommand("path", WEBCMD, WU, NULL, "LocalFS/Rename", renameLocalObject);
         new WebCommand("path", WEBCMD, WU, NULL, "LocalFS/Backup", backupLocalFS);
-        new WebCommand("path", WEBCMD, WU, NULL, "LocalFS/Restore", restoreLocalFS);
-        new WebCommand("path", WEBCMD, WU, NULL, "LocalFS/Migrate", migrateLocalFS);
+        (new WebCommand("path", WEBCMD, WU, NULL, "LocalFS/Restore", restoreLocalFS))->setLocalOnly();
+        (new WebCommand("path", WEBCMD, WU, NULL, "LocalFS/Migrate", migrateLocalFS))->setLocalOnly();
         new WebCommand(NULL, WEBCMD, WU, NULL, "LocalFS/Hashes", showLocalFSHashes);
 
         new WebCommand("path", WEBCMD, WU, "ESP221", "SD/Show", showSDFile);

@@ -10,6 +10,7 @@
 #include "Driver/sdspi.h"
 #include "src/Config.h"
 #include "../src/SDMenuEvents.h"
+#include "src/MediaGen.h"  // spec 6.2: mounts, unmounts and scan blind periods
 
 #include <filesystem>
 #include <system_error>
@@ -148,6 +149,14 @@ std::error_code sd_mount(int max_files) {
     log_info("Mount_sd sdspi");
     esp_err_t err;
 
+    // Spec 6.2: a real mount (false -> true) bumps the media generation. The
+    // destructor reports the result on every return path, the cleanup one
+    // included.
+    struct MountResult {
+        bool was;
+        ~MountResult() { MediaGen::onMountResult(was, sd_is_mounted); }
+    } mountResult { sd_is_mounted };
+
     // mount_prepare_mem() ... minus the strdup of base_path
     // Search for a free drive slot
     BYTE pdrv = FF_DRV_NOT_USED;
@@ -207,6 +216,7 @@ void sd_unmount() {
 
     // clear flag
     sd_is_mounted = false;
+    MediaGen::onUnmount(true);  // spec 6.2: every unmount bumps the media generation
 }
 
 void sd_deinit_slot() {
@@ -262,6 +272,17 @@ void sd_populate_files_menu() {
     if (!config->_oled) {
         return;
     }
+
+    // Spec 6.2 (R3-2): a scan can keep the polling task from seeing a
+    // card-detect edge for seconds (it runs there on a card-detect edge, and
+    // on the protocol, HTTP and RSS tasks). The upload cache is neither
+    // published nor used until the scan has ended AND a later poller pass has
+    // polled the pins (PR3 review fix 2): leaving this scope, on every path a
+    // throw included, hands the end to the poller, whose next unpaused pass
+    // runs poll_gpios() and only then ends the period (Protocol.cpp
+    // polling_loop). Ending it here instead would drop the blind flag while
+    // an edge the scan hid is still unprocessed.
+    MediaGen::BlindHandoff blind;
 
     // Clear the file list to start
     config->_oled->_menu->prep_for_sd_update();

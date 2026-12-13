@@ -16,6 +16,7 @@
 #include "WebUI/Authentication.h"
 #include "FileStream.h"  // FileStream and Channel
 #include "Error.h"
+#include "JobRecord.h"  // JobRec::Admission
 
 #include <cstdint>
 
@@ -32,6 +33,23 @@ private:
     bool     _hadError = false;  // Track if file processing encountered an error
     bool     _ended_midline = false;  // last content line ended at EOF, not on '\n'
 
+    // The admission execute opened this file for (spec 5.1), or Admission{}
+    // (gen 0) for a display-only view such as [ESP221]. Every JobRec call in
+    // InputFile.cpp is gated on JobLaunch::mayEmit(_job) (PD11).
+    const JobRec::Admission _job;
+
+    // startJob() has run: the open side effects (OLED job latch, "Run file
+    // opened", parser and comment clears) fired, so ~InputFile fires the close
+    // ones. False only for a job file execute discarded before J3 (F11).
+    bool _started = false;
+
+    // abandonLaunch() ran: the launch failed after J3 (startJob or
+    // registration threw), so ~InputFile does only what cannot throw.
+    bool _abandoned = false;
+
+    // The read-error ending (J8): the only read-failure path.
+    void failRead(Error err);
+
     // Adapts InputFile::read() to assemble_line's nextByte(ctx) contract.
     // A static member can reach read() regardless of its access level.
     static int readByteThunk(void* ctx);
@@ -42,7 +60,30 @@ public:
     // fsname is the default file system on which the file is located, in case the path does not specify
     // path is the full path to the file
     // channel is the I/O channel on which status about the use of this file will be reported
+    //
+    // Display-only (the [ESP221] file view): makes no JobRec call, ever (PD11).
+    // Its OLED and log side effects are those of any open and close.
     InputFile(const char* fsname, const char* path, WebUI::AuthenticationLevel auth_level, Channel& channel);
+    // A job, opened by JobLaunch::execute for admission `job` (spec 5.1). The
+    // constructor makes no J3: execute calls onFileOpened(job) after it, and
+    // discards the file if that fails (F11). ~InputFile ends the job's teardown
+    // with onFileClosed(job) (spec 5.6).
+    // The constructor opens the file only: the launcher calls startJob() once
+    // J3 accepted it. A file discarded unstarted closes with no side effects.
+    InputFile(const char* fsname, const char* path, WebUI::AuthenticationLevel auth_level, Channel& channel,
+              const JobRec::Admission& job);
+
+    // The open side effects of a job (OLED job latch, "Run file opened", parser
+    // and comment clears). Idempotent; the display-only constructor calls it.
+    void startJob();
+
+    // PR3 review fix 3: marks a job whose launch failed after J3 (startJob or
+    // registration threw, likely out of memory). Its destructor then clears
+    // the OLED job latch (no allocation), closes the file and makes the gated
+    // onFileClosed(_job), and nothing else: no OLED menu, log, motion sync or
+    // position work, each of which can allocate and throw out of the
+    // destructor. The launcher calls it just before deleting the file.
+    void abandonLaunch() noexcept { _abandoned = true; }
 
     InputFile(const InputFile&) = delete;
     InputFile& operator=(const InputFile&) = delete;
@@ -70,7 +111,10 @@ public:
     WebUI::AuthenticationLevel getAuthLevel() { return _auth_level; }
 
     // Channel methods
+    // A job file is a read-only broadcast leaf: drop log output instead of writing it
+    // to the FILE* (an fwrite there sets the sticky error flag; ).
     size_t   write(uint8_t c) override { return 0; }
+    size_t   write(const uint8_t* buffer, size_t length) override { return 0; }
     void     ack(Error status) override;
     Channel* pollLine(char* line) override;
     void     stopJob() override;
