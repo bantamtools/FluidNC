@@ -59,3 +59,8 @@ private:
 bool wsFrameAcceptable(const uint8_t* data, size_t len);
 // A /command text is acceptable when it is at most 254 bytes and holds no NUL.
 bool commandTextAcceptable(const char* data, size_t len);
+// An HTTP /command text is an [ESP...] command (run inline by the web server)
+// only when, after optional leading spaces or tabs, it starts with "[ESP".
+// "[ESP" later in the line ("$H [ESP]") does not count: such a line takes the
+// G-code path to the protocol task ( HC-25).
+bool isEspCommand(const char* data, size_t len);

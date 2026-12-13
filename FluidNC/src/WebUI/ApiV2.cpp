@@ -22,6 +22,7 @@
 #    include "WebServer.h"    // Web_Server (friend ApiV2), UploadStatus
 #    include "WebSettings.h"  // git_info_short (Menu.h)
 
+#    include "../ApiUnlockHandshake.h"  // the start's unlock request (audit 2026-12-13 )
 #    include "../ApiV2Rules.h"
 #    include "../Error.h"
 #    include "../FluidPath.h"
@@ -44,7 +45,7 @@
 #    include "../Pairing/RevokeRules.h"
 #    include "../Pairing/UploadContract.h"  // discardAtEnd: the upload START's mode re-check
 #    include "../Serial.h"  // allChannels
-#    include "../Settings.h"  // settings_execute_line
+#    include "../Settings.h"
 #    include "../SettingsDefinitions.h"  // api_v2_enable, completion_marking, config_filename
 #    include "../System.h"  // sys
 #    include "Driver/localfs.h"  // sdName, localfsName
@@ -1063,15 +1064,25 @@ namespace WebUI {
         }
 
         if (d.action == ApiV2Rules::StartAction::UnlockThenAccept) {
-            // The unlock rule (ledger M50). STAGE 0 ONLY (H1, follow-up 15): clearing an
-            // API-cancel Alarm and auto-homing on the next start is implicit
-            // motion, accepted only on a .dev build with the user present,
-            // and revisited at the increment-2 gate before Stage 1. The $X
-            // command runs disable_alarm_lock itself (isStuck check,
-            // AlarmUnlock message, Idle), so nothing of it is copied here.
-            // It runs under the start's slot claim (spec 2.2 rule 2): dispatch claims nothing.
-            char unlock[] = "$X";
-            settings_execute_line(unlock, allChannels, AuthenticationLevel::LEVEL_ADMIN, SlotContext::under(slot));
+            // The unlock rule (ledger M50): an API cancel's Alarm is cleared by the next API
+            // start, then the job homes and plots. The unlock is $X's own (alarm_unlock: the
+            // isStuck check, the AlarmUnlock message, Idle), run on the protocol task, which owns
+            // sys.state (audit 2026-12-13 finding ; PROTOCOL.md 3.6). This handler opens a
+            // request for the record it decided on, posts apiUnlockEvent and waits at most
+            // 500 ms (ApiUnlockHandshake.h). The protocol task re-checks the decision before it
+            // acts, and acts only while this start still waits: on the bound the request is
+            // abandoned and can no longer unlock. A full event queue is 503 and changes nothing.
+            // The start keeps its slot claim across the wait; the protocol task takes none.
+            ApiUnlock::Handshake& unlock = ApiUnlock::instance();
+            const uint32_t        req    = unlock.open(s.b.seq);
+            if (!protocol_send_event_checked(&apiUnlockEvent, reinterpret_cast<void*>(static_cast<uintptr_t>(req)))) {
+                unlock.withdraw(req);
+                replyError(Route::Jobs, Code::Unavailable, JobRef::Omit, nullptr, "event queue full, retry");
+                return;
+            }
+            unlock.await(req, [](uint32_t ms) { vTaskDelay(pdMS_TO_TICKS(ms)); });
+            // As before: Idle proceeds; anything else (a stuck control pin, a declined or
+            // abandoned unlock) is 409 alarm.
             if (machineNow() != MachineState::Idle) {
                 replyError(Route::Jobs, Code::Alarm, JobRef::Omit, nullptr);
                 return;

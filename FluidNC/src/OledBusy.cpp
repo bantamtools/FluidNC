@@ -4,6 +4,8 @@
 
 #include "OledBusy.h"
 
+#include "TimeReached.h"
+
 void OledBusy::ping(uint32_t now) {
     // Hot path: Stage2 steady state.
     if (_stage.load() == BusyStage::Stage2) {
@@ -63,7 +65,7 @@ void OledBusy::clear(BusyReason reason, uint32_t now) {
     } else {
         // Streaming: use the idle timeout for a graceful exit.
         uint32_t min_end = _stage_shown_ms.load() + 2000;
-        _idle_deadline_ms.store((now >= min_end) ? now : min_end);
+        _idle_deadline_ms.store(time_reached(now, min_end) ? now : min_end);
         _count.store(0);
     }
 }
@@ -92,8 +94,8 @@ bool OledBusy::evaluate(uint32_t now, bool machine_running) {
     // File uploads don't use the idle timeout; only clear() ends them.
     // Don't exit while the machine is still in Run: that avoids a garbled
     // display when show_all() renders with Run before the Idle report arrives.
-    if (_reason.load() != BusyReason::FileUpload && !machine_running && now >= _idle_deadline_ms.load() &&
-        now >= _stage_shown_ms.load() + 1000) {
+    if (_reason.load() != BusyReason::FileUpload && !machine_running && time_reached(now, _idle_deadline_ms.load()) &&
+        time_reached(now, _stage_shown_ms.load() + 1000)) {
         _count.store(0);
         _reason.store(BusyReason::None);
         _stage.store(BusyStage::Off);
@@ -120,9 +122,14 @@ bool OledBusy::consumeCleanup() {
 }
 
 bool OledBusy::redrawDue(uint32_t now) {
-    if (now < _next_redraw_ms.load()) {
+    // 0 is the "redraw now" request from set() and the Stage1 entry. Test it
+    // explicitly: a signed difference reads 0 as in the future once the clock
+    // is past 2^31.
+    const uint32_t next = _next_redraw_ms.load();
+    if (next != 0 && !time_reached(now, next)) {
         return false;
     }
-    _next_redraw_ms.store(now + 1000);
+    const uint32_t following = now + 1000;
+    _next_redraw_ms.store(following != 0 ? following : 1);  // never the force value
     return true;
 }

@@ -23,6 +23,16 @@ bool configDumpAllowed(bool toFile, State s);
 // holds, not by this rule.
 bool backgroundWriteAllowed(State s);
 
+// The v1 SD listing (GET /upload with no `action` argument): refused as busy
+// (409 "Busy: a job is running") while a job record is non-terminal, or
+// outside Idle, Alarm and ConfigAlarm, before the card is touched (no mount,
+// no directory walk, no free-space read). A request carrying an action
+// (delete, rename, createdir...) is not a pure listing and is not refused
+// here: its own slot claim and state check refuse it, and refusing it here
+// could report an action that already ran as refused. A POST (an upload,
+// which lists after it is stored) is not a pure listing either.
+bool sdListingBusy(bool isGet, bool hasAction, State s, bool jobLive);
+
 // A runtime pairing credential write (owner decision 2026-11-30, "refuse writes
 // unless idle"; boot initialization is exempt): backgroundWriteAllowed (Idle,
 // Alarm or ConfigAlarm) and no planner block queued. Plain reads,

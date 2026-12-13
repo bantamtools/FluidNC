@@ -47,6 +47,9 @@ namespace Machine {
     }
 
     bool UserOutputs::setDigital(size_t io_num, bool isOn) {
+        if (io_num >= MaxUserDigitalPin) {
+            return false;
+        }
         Pin& pin = _digitalOutput[io_num];
         if (pin.undefined()) {
             return !isOn;  // It is okay to turn off an undefined pin, for safety
@@ -56,6 +59,9 @@ namespace Machine {
     }
 
     bool UserOutputs::setAnalogPercent(size_t io_num, float percent) {
+        if (io_num >= MaxUserAnalogPin) {
+            return false;
+        }
         Pin& pin = _analogOutput[io_num];
 
         // look for errors, but ignore if turning off to prevent mass turn off from generating errors

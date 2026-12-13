@@ -15,9 +15,11 @@
 #include "JobRecord.h"  // d3 hooks J1-J20
 #include "MacroSlot.h"  // a macro's claim: lineReturned, abandon (spec 2.4.1)
 #include "ApiV2Rules.h"  // runQueuedControl: the dequeue half of an API control (spec 5.3)
+#include "ApiUnlockHandshake.h"  // the API start's unlock on this task (audit 2026-12-13 )
 #include "HomeBeforeRun.h"   // pure home-before-run decision (unit-tested)
 #include "GCode.h"           //  emit_pause_instruction_clear / reemit_pause_instruction
 #include "CompletionMark.h"  // : strip-on-start helper
+#include "TimeReached.h"     // : wrap-safe long-press threshold
 #include "Config.h"
 #include "Error.h"
 #include "Event.h"
@@ -2647,11 +2649,11 @@ static void protocol_do_enter() {
         uint32_t threshold = millis() + config->_control->_long_press_ms;
         
         // Block while button held (safe - machine is stopped)
-        while (config->_control->enter_pressed() && millis() < threshold) {
+        while (config->_control->enter_pressed() && !time_reached(millis(), threshold)) {
             delay_ms(10);
         }
         
-        if (millis() >= threshold) {
+        if (time_reached(millis(), threshold)) {
             // Long press - Cancel
             log_info("Cancel requested during hold");
             protocol_send_event(&resetEvent);
@@ -3201,10 +3203,10 @@ static void protocol_do_enter() {
                         // Distinguish short press (launch) from long press (skip).
                         // Block-poll is safe here: the machine is idle on the postrun screen.
                         uint32_t threshold = millis() + config->_control->_long_press_ms;
-                        while (config->_control->enter_pressed() && millis() < threshold) {
+                        while (config->_control->enter_pressed() && !time_reached(millis(), threshold)) {
                             delay_ms(10);
                         }
-                        bool is_hold = (millis() >= threshold);
+                        bool is_hold = time_reached(millis(), threshold);
 
                         if (is_hold) {
                             std::optional<JobRec::SlotClaim> claim;
@@ -3533,6 +3535,43 @@ static void protocol_do_api_control(void* arg) {
 }
 ArgEvent apiControlEvent { protocol_do_api_control };
 
+// The API start's unlock (the unlock rule, ledger M50), on this task: the start on wifi_task
+// opened the request, posted apiUnlockEvent and waits for it (ApiUnlockHandshake.h). The claim
+// comes first: a request the start already abandoned, or a stale one, does nothing. Then the
+// start's decision is re-checked as it is now: still Alarm, and the most recent record still the
+// one the start decided on, eligible, with the unlock armed (read under the record lock). A reset
+// or an alarm since disarms it (onReset, onAlarm). The start holds its operation slot claim for
+// the whole wait; nothing here takes the slot. The record copy is static: about 300 bytes, never
+// a local on this task's stack.
+static void protocol_service_api_unlock(uint32_t seq) {
+    ApiUnlock::Handshake& h     = ApiUnlock::instance();
+    uint32_t              asked = 0;
+    if (!h.claim(seq, asked)) {
+        return;
+    }
+    static JobRec::Record s_rec;
+    bool                  eligible = false;
+    const bool            have     = ApiV2Rules::snapshotStartRecord(JobRec::instance(), s_rec, eligible);
+    bool                  unlocked = false;
+    if (ApiUnlock::shouldUnlock(sys.state == State::Alarm, have, eligible, s_rec.seq, asked)) {
+        unlocked = alarm_unlock() == Error::Ok && sys.state == State::Idle;
+    }
+    h.finish(seq, unlocked);
+}
+
+// The apiUnlockEvent handler. arg = the request's sequence number. The event queue is also
+// pumped from other tasks (see protocol_do_api_control): there the request is only deferred,
+// and protocol_handle_events serves it on this task, before anything dequeued after it.
+static void protocol_do_api_unlock(void* arg) {
+    const uint32_t seq = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg));
+    if (!onProtocolTask()) {
+        ApiUnlock::instance().defer(seq);
+        return;
+    }
+    protocol_service_api_unlock(seq);
+}
+ArgEvent apiUnlockEvent { protocol_do_api_unlock };
+
 // The problem is that report_realtime_status needs a channel argument
 // Event statusReportEvent { protocol_do_status_report(XXX) };
 
@@ -3570,6 +3609,13 @@ void protocol_handle_events() {
     // F5: a macro trigger a pump on another task deferred runs here, on this task only.
     if (onProtocolTask()) {
         run_deferred_macros();
+    }
+    // The API start's unlock a pump on another task deferred (protocol_do_api_unlock): on this
+    // task only, before anything dequeued after it.
+    if (onProtocolTask()) {
+        if (const uint32_t seq = ApiUnlock::instance().takeDeferred()) {
+            protocol_service_api_unlock(seq);
+        }
     }
     EventItem item;
     while (xQueueReceive(event_queue, &item, 0)) {

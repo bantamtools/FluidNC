@@ -2,6 +2,8 @@
 // Use of this source code is governed by a GPLv3 license (see LICENSE).
 #include "LineIngress.h"
 
+#include <cstring>
+
 IngressKind LineIngress::decide(uint8_t ch, bool actsAsRealtime) {
     const bool term = (ch == '\r' || ch == '\n');
     if (actsAsRealtime && ch == 0x18) {
@@ -107,4 +109,14 @@ bool commandTextAcceptable(const char* data, size_t len) {
         }
     }
     return true;
+}
+
+bool isEspCommand(const char* data, size_t len) {
+    size_t i = 0;
+    while (i < len && (data[i] == ' ' || data[i] == '\t')) {
+        ++i;
+    }
+    static const char prefix[] = "[ESP";
+    const size_t      n        = sizeof(prefix) - 1;
+    return len - i >= n && memcmp(data + i, prefix, n) == 0;
 }

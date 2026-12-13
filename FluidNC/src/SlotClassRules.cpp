@@ -91,7 +91,7 @@ namespace {
         {"LocalFS/Migrate", Class::Change, Class::Change, JobRec::SlotLabel::File},
         {"LocalFS/Hashes", Class::Read, Class::Read, JobRec::SlotLabel::None},
         {"SD/Show", Class::Change, Class::Change, JobRec::SlotLabel::File},
-        {"SD/Checksum", Class::Read, Class::Read, JobRec::SlotLabel::None},
+        {"SD/Checksum", Class::Change, Class::Change, JobRec::SlotLabel::File},
         {"SD/Size", Class::Read, Class::Read, JobRec::SlotLabel::None},
         {"SD/Run", Class::Start, Class::Start, JobRec::SlotLabel::Prep},
         {"SD/Delete", Class::Change, Class::Change, JobRec::SlotLabel::File},

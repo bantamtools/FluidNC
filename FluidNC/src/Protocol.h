@@ -174,6 +174,11 @@ extern NoArgEvent enterEvent;
 // task: revalidates against the current record (ApiV2Rules::runQueuedControl)
 // and acts only if the control is still eligible.
 extern ArgEvent apiControlEvent;
+// The API start's post-cancel unlock (the unlock rule, ledger M50; audit 2026-12-13 ).
+// arg = the request's sequence number (ApiUnlockHandshake.h). Runs on the protocol task:
+// claims the request (nothing if its start stopped waiting), re-checks the unlock is still
+// eligible and the state still Alarm, and runs alarm_unlock, the unlock of $X.
+extern ArgEvent apiUnlockEvent;
 
 // extern NoArgEvent statusReportEvent;
 

@@ -37,6 +37,7 @@
 
 #include "src/HashFS.h"
 #include "src/SHA256Hex.h"  // ESP222 SD/Checksum: streaming SHA-256 of an uploaded file
+#include "src/ChecksumRules.h"  // ESP222 SD/Checksum: the per-chunk pump / yield / stop decision
 
 #include <cstring>
 #include <new>  // std::bad_alloc (PR 4 gate, R5)
@@ -459,12 +460,20 @@ namespace WebUI {
     // otherwise time out instead of failing fast.
     // Idle-gated by the WebCommand framework: the default cmdChecker
     // (notIdleOrAlarm, see Settings.h) rejects a non-Idle/Alarm controller with
-    // error:120 (AnotherInterfaceBusy) BEFORE this handler runs, so a hash never
-    // races a plot reading the SD VFS (max_files=1). The host fails that busy
-    // reply CLOSED (it's an "error:" line and the connected firmware satisfies
-    // the host's version gate). This handler therefore only runs when Idle/Alarm.
-    // Cooperatively yields every ~32 KB so a long hash does not starve status/
-    // realtime servicing (there is no armed task watchdog on this build).
+    // error:120 (AnotherInterfaceBusy) BEFORE this handler runs. The host fails
+    // that busy reply CLOSED (it's an "error:" line and the connected firmware
+    // satisfies the host's version gate). That gate is checked once, at entry:
+    // what keeps a job or motion from starting during the hash is the operation
+    // slot, which this command holds (class Change in SlotClassRules, ); a
+    // start from another channel gets the busy reply. The card has one open
+    // file (max_files=1).
+    // Every ~32 KB the loop checks again (ChecksumRules::step): on the protocol
+    // task (USB/UART $SD/Checksum) it pumps realtime so status / ? / abort stay
+    // alive; off it (HTTP /command runs this on wifi_task) it only yields, since
+    // protocol_execute_realtime() would run Stepper::prep_buffer() and the
+    // suspend loop on the wrong task. On either task it stops with
+    // [CHECKSUM:ERR:BUSY] if the machine has left Idle/Alarm, or
+    // [CHECKSUM:ERR:ABORTED] on sys.abort.
     //
     // Protocol note: every outcome OF THIS HANDLER (success OR error) emits a
     // [CHECKSUM:...] line and returns Error::Ok, so the wire is "[CHECKSUM:...]\nok"
@@ -494,9 +503,18 @@ namespace WebUI {
             while ((len = in.read(buf, sizeof(buf))) > 0) {
                 sha256_update(ctx, buf, len);
                 if ((++chunks & 0x3F) == 0) {
-                    protocol_execute_realtime();  // keep status / ? / abort alive
-                    if (sys.abort) {
+                    ChecksumRules::Step step = ChecksumRules::step(protocol_on_protocol_task(), !notIdleOrAlarm(), sys.abort);
+                    if (step == ChecksumRules::Step::Pump) {
+                        protocol_execute_realtime();  // keep status / ? / abort alive
+                        // The pump may have aborted or started motion: decide again, without pumping.
+                        step = ChecksumRules::step(false, !notIdleOrAlarm(), sys.abort);
+                    }
+                    if (step == ChecksumRules::Step::StopAborted) {
                         log_to(out, "[CHECKSUM:ERR:ABORTED]");
+                        return Error::Ok;
+                    }
+                    if (step == ChecksumRules::Step::StopBusy) {
+                        log_to(out, "[CHECKSUM:ERR:BUSY]");
                         return Error::Ok;
                     }
                     delay_ms(0);  // yield so the output task can drain

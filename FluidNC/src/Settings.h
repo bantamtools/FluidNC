@@ -482,6 +482,11 @@ public:
 // Execute the startup script lines stored in non-volatile storage upon initialization
 void  settings_execute_startup();
 Error settings_execute_line(char* line, Channel& out, WebUI::AuthenticationLevel, const SlotContext& ctx);
+// The unlock of $X (ProcessSettings.cpp): ConfigAlarm is refused; in Alarm, a stuck control pin
+// refuses it (and raises a ControlPin alarm), otherwise the AlarmUnlock message and Idle; any
+// other state is left as it is. Writes sys.state: call it on the protocol task. $X calls it, and
+// so does the API start's unlock event (Protocol.cpp).
+Error alarm_unlock();
 Error do_command_or_setting(const char* key, char* value, WebUI::AuthenticationLevel auth_level, Channel&, const SlotContext& ctx);
 Error execute_line(char* line, Channel& channel, WebUI::AuthenticationLevel auth_level);
 

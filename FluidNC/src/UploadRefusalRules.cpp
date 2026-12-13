@@ -23,6 +23,10 @@ bool pairingWriteAllowed(State s, bool plannerEmpty) {
     return backgroundWriteAllowed(s) && plannerEmpty;
 }
 
+bool sdListingBusy(bool isGet, bool hasAction, State s, bool jobLive) {
+    return isGet && !hasAction && (jobLive || !backgroundWriteAllowed(s));
+}
+
 bool uploadAllowed(State s) {
     return backgroundWriteAllowed(s);
 }

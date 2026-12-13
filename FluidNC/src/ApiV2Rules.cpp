@@ -720,11 +720,10 @@ StartDecision decideStart(const StartSnapshot& s) {
     if (s.slot_busy) {
         return reply(Code::Busy, JobRef::Current);
     }
-    // Unlock rule (ledger M50). STAGE 0 ONLY (ledger M50, lead decision H1,
-    // follow-up 15): clearing an API-cancel Alarm and auto-homing on the next
-    // start is implicit motion, accepted only on a .dev build with the user
-    // present, and is revisited at the increment-2 gate before any
-    // user-facing stage. The unlock is deferred to the returned action.
+    // Unlock rule (ledger M50; lead decision H1, follow-up 15; kept by owner
+    // decision, audit 2026-12-13 finding ): an API-cancel Alarm is cleared
+    // by the next API start, which then homes. The unlock is deferred to the
+    // returned action, which runs it on the protocol task (ApiV2::handleJobs).
     bool unlock = false;
     if (s.machine == MachineState::Alarm && s.last_is_api_cancel_with_unlock_alarm) {
         unlock = true;
@@ -1069,8 +1068,10 @@ Code decideUploadStart(const UploadSnapshot& s) {
     // homing ALARM:6 does not latch, and the machine is Idle again about 0.5 s
     // later without $X (a stale cycleStopEvent, Stepper.cpp:207-218, reaches
     // protocol_do_cycle_stop's Alarm case, Protocol.cpp:1326-1347), so the
-    // refused window is that transient. After a cancel from running, code
-    // reading predicts the same; not yet confirmed. Open question Q-D3-1 (lead
+    // refused window is that transient. After a cancel from running it is the
+    // same (HW85 2026-09-29; HandWriter 2026-12-13: ALARM:3, then Idle about
+    // 0.5 s later), and a cancel from a settled hold raises no alarm at all
+    // (PROTOCOL.md 2.5, 3.8). Open question Q-D3-1 (lead
     // and d4); pinned by ApiV2RulesTest.uploadInPostCancelAlarmIsBusy. Do not
     // widen here.
     if (s.machine != MachineState::Idle || s.slot_busy) {

@@ -116,6 +116,11 @@ namespace WebUI {
     // (UploadRefusalRules::uploadStep; owner decision 2026-10-02).
     static const char kFlashBusy[] = "Busy: a job is running or motion is active";
 
+    // The v1 SD listing (GET /upload with no action) during a job, or outside
+    // Idle, Alarm and ConfigAlarm: refused with 409 before the card is touched
+    // (UploadRefusalRules::sdListingBusy; audit 2026-12-13 finding #3).
+    static const char kSdListingBusy[] = "Busy: a job is running";
+
     // The upload in progress goes to LocalFS (set at UPLOAD_FILE_START).
     static bool s_upload_localfs = false;
     // The last upload (SD or LocalFS) failed because it was refused as
@@ -624,10 +629,10 @@ namespace WebUI {
             _webserver->send(400, "text/plain", "Invalid command");
             return;
         }
-        //if it is internal command [ESPXXX]<parameter>
-        // cmd.trim();
-        int ESPpos = cmd.find("[ESP");
-        if (ESPpos != std::string::npos) {
+        // An internal command [ESPXXX]<parameter> runs inline here, on wifi_task, only when
+        // the line starts with "[ESP" (after optional blanks). Anything else, "$H [ESP]"
+        // included, takes the G-code path to the protocol task ( HC-25).
+        if (isEspCommand(cmd.data(), cmd.length())) {
             char line[256];
             memcpy(line, cmd.data(), cmd.length());
             line[cmd.length()] = '\0';
@@ -1172,6 +1177,17 @@ namespace WebUI {
         s_upload_busy       = false;
         s_upload_low_memory = false;
         resetUploadContract();
+
+        // The v1 SD listing reads the card on this task (mount, directory walk,
+        // free space) with no claim of its own, while a job reads its file from
+        // the same card. A pure listing is refused as busy before any of that.
+        // A request with an action keeps its own slot claim and state check below.
+        if (strcmp(fs, sdName) == 0 &&
+            UploadRefusalRules::sdListingBusy(
+                _webserver->method() == HTTP_GET, _webserver->hasArg("action"), sys.state, JobRec::instance().hasNonTerminal())) {
+            sendStatus(409, kSdListingBusy);
+            return;
+        }
 
         std::string path("");
         std::string sstatus("Ok");

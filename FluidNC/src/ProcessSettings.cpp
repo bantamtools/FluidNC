@@ -351,7 +351,9 @@ static Error isStuck() {
     }
     return Error::Ok;
 }
-static Error disable_alarm_lock(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
+// The unlock ($X), shared by the $X command and the API start's unlock, which runs it on the
+// protocol task (Protocol.cpp protocol_service_api_unlock; audit 2026-12-13 finding ).
+Error alarm_unlock() {
     if (sys.state == State::ConfigAlarm) {
         return Error::ConfigurationInvalid;
     }
@@ -366,6 +368,9 @@ static Error disable_alarm_lock(const char* value, WebUI::AuthenticationLevel au
         // Don't run startup script. Prevents stored moves in startup from causing accidents.
     }  // Otherwise, no effect.
     return Error::Ok;
+}
+static Error disable_alarm_lock(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
+    return alarm_unlock();
 }
 static Error report_ngc(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
     report_ngc_parameters(out);

@@ -1109,9 +1109,15 @@ namespace WebUI {
         // which calls esp_wifi_connect() directly.
         // Respects the autoReconnect flag (disabled during motion per ).
         if (WiFi.getAutoReconnect() && !_sta_got_ip) {
-            static uint32_t nextReconnectAt = 0;
-            if (millis() >= nextReconnectAt) {
-                nextReconnectAt = millis() + 10000;
+            // : elapsed time, not a stored deadline. millis() wraps after
+            // ~49.7 days, and a deadline left over from before a long
+            // connected spell (over ~24.8 days) would read as far in the future.
+            static bool     attempted       = false;
+            static uint32_t lastReconnectAt = 0;
+            const uint32_t  now             = millis();
+            if (!attempted || now - lastReconnectAt >= 10000) {
+                attempted       = true;
+                lastReconnectAt = now;
                 if (WiFi.getMode() & WIFI_MODE_STA) {
                     log_info("WiFi: attempting reconnect");
                     WiFi.reconnect();
