@@ -50,6 +50,10 @@ bool addScannedEntry(SDFileTable& t, const char* relPath, bool isDir,
 bool addOrReplaceEntry(SDFileTable& t, const char* relPath, bool isDir,
                        uint32_t mtime, FileClass cls);
 
+// relPath for removeEntryByPath, removeSubtreeByPath and both paths of
+// applyCompletionTransition may omit the leading '/' (: "a.gcode" means
+// "/a.gcode"); they are rooted before lookup.
+//
 // Remove the single live entry at relPath. Returns true if one was found and
 // removed; false on a null/malformed path or no matching live entry.
 bool removeEntryByPath(SDFileTable& t, const char* relPath);

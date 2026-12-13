@@ -8,9 +8,20 @@
 
 #include <cstddef>
 #include <cstring>
+#include <string>
 
 namespace sdfiles {
 namespace SDScan {
+
+// : callers may pass a card-relative path without the leading '/' (a WebUI or
+// USB $SD/Run name such as "✓name.gcode"). SDMenu::resolvePath requires
+// the rooted form and keeps that strict contract, so the path-keyed cache updates
+// below root their arguments first. Null/empty -> empty (resolves to nothing).
+static std::string rootedMenuPath(const char* p) {
+    if (p == nullptr || p[0] == '\0') return std::string();
+    if (p[0] == '/') return std::string(p);
+    return std::string("/") + p;
+}
 
 bool addScannedEntry(SDFileTable& t, const char* relPath, bool isDir,
                      uint32_t mtime, FileClass cls) {
@@ -118,13 +129,13 @@ bool addOrReplaceEntry(SDFileTable& t, const char* relPath, bool isDir,
 }
 
 bool removeEntryByPath(SDFileTable& t, const char* relPath) {
-    EntryId id = SDMenu::resolvePath(t, relPath);
+    EntryId id = SDMenu::resolvePath(t, rootedMenuPath(relPath).c_str());
     if (id == kInvalidEntry) return false;
     return t.removeEntry(id);
 }
 
 bool removeSubtreeByPath(SDFileTable& t, const char* relPath) {
-    EntryId id = SDMenu::resolvePath(t, relPath);
+    EntryId id = SDMenu::resolvePath(t, rootedMenuPath(relPath).c_str());
     if (id == kInvalidEntry) return false;
     t.removeSubtree(id);
     return true;
@@ -132,23 +143,23 @@ bool removeSubtreeByPath(SDFileTable& t, const char* relPath) {
 
 bool applyCompletionTransition(SDFileTable& t, const char* sourceRel,
                                const char* destRel) {
+    // No destination says nothing about the new state: change nothing.
+    if (destRel == nullptr || destRel[0] == '\0') return false;
+
     // Determine the new completed state from the leaf basename of destRel.
-    bool newCompleted = false;
-    if (destRel != nullptr) {
-        const char* lastSlash = std::strrchr(destRel, '/');
-        const char* leaf = (lastSlash != nullptr) ? lastSlash + 1 : destRel;
-        newCompleted = (std::strncmp(leaf, kCompletionPrefix, kCompletionPrefixLen) == 0);
-    }
+    const char* lastSlash    = std::strrchr(destRel, '/');
+    const char* leaf         = (lastSlash != nullptr) ? lastSlash + 1 : destRel;
+    const bool  newCompleted = (std::strncmp(leaf, kCompletionPrefix, kCompletionPrefixLen) == 0);
 
     // Resolve the source entry (pre-transition path). Nothing to do if absent.
-    EntryId src = SDMenu::resolvePath(t, sourceRel);
+    EntryId src = SDMenu::resolvePath(t, rootedMenuPath(sourceRel).c_str());
     if (src == kInvalidEntry) return false;
 
     // Resolve the twin (the existing entry at the destination path) unconditionally,
     // BEFORE any mutation, while src still carries its old completion state and differs
     // from the twin. The arena determines whether a same-canonical twin exists; disk
     // state (clobbered or not) is irrelevant — stale twins must be collapsed regardless.
-    EntryId twin = SDMenu::resolvePath(t, destRel);
+    EntryId twin = SDMenu::resolvePath(t, rootedMenuPath(destRel).c_str());
 
     // Remove the twin if it exists and is distinct from src.
     bool removed = false;
