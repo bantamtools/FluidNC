@@ -20,6 +20,7 @@
 #include "GCode.h"  // gc_modal_t
 #include "Types.h"  // State
 #include "ChannelInputQueue.h"  // ChannelInputQueue (_queue)
+#include "OutputQueueRules.h"   // OutputQueue::ReplyHold (_replyHold)
 #include <Stream.h>
 #include <freertos/FreeRTOS.h>  // TickType_T
 #include <queue>  // no longer used here; kept for files that get std::queue transitively
@@ -84,6 +85,11 @@ protected:
     // from the producer, output, and polling tasks, hence atomic.
     std::atomic<int32_t> _pendingOut { 0 };
 
+    // (BT_SVG ) Set while a command writes a reply a host parses (e.g. the
+    // $SD/ListMenu listing): lines sent to this channel then wait for queue
+    // space like an ack instead of being dropped (OutputQueueRules.h).
+    OutputQueue::ReplyHold _replyHold;
+
     // ( Stage 2 / M4) Guard _queue against cross-task access. After the WS server
     // moves to the wifi_task, WSChannel::push (wifi_task) races the poller's pollLine
     // front/pop/size on the same std::queue -> a concurrent push can realloc the deque
@@ -111,6 +117,10 @@ public:
     void    pendingOutInc() { _pendingOut.fetch_add(1, std::memory_order_acq_rel); }
     void    pendingOutDec() { _pendingOut.fetch_sub(1, std::memory_order_acq_rel); }
     int32_t pendingOut() const { return _pendingOut.load(std::memory_order_acquire); }
+
+    // A command handler holds its reply for its own duration with
+    // OutputQueue::ReplyHold::Scope hold(out.replyHold(), reply_hold_owner());
+    OutputQueue::ReplyHold& replyHold() { return _replyHold; }
 
     Channel(const char* name, bool addCR = false) : _name(name), _linelen(0), _addCR(addCR) {}
     virtual ~Channel() = default;

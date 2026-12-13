@@ -244,6 +244,15 @@ void send_line(Channel& channel, const char* message, bool droppable);
 void send_line(Channel& channel, const std::string* message, bool droppable);
 void send_line(Channel& channel, const std::string& message, bool droppable);
 
+// The owner for OutputQueue::ReplyHold::Scope: a command handler holds its
+// reply with
+//   OutputQueue::ReplyHold::Scope hold(out.replyHold(), reply_hold_owner());
+// so the lines it sends to `out` wait for queue space instead of dropping
+// (BT_SVG ; OutputQueueRules.h). Only while the machine is Idle or
+// Alarm: in any other state it returns nullptr (no hold), so a reply sent
+// mid-job never makes the protocol task wait and starve segment prep.
+const void* reply_hold_owner();
+
 // Lines the output queue dropped since boot (OutputQueueRules.h): a full queue
 // drops a droppable line at once and any other line after its bounded wait.
 uint32_t output_messages_dropped();

@@ -89,6 +89,27 @@ enum class WindowResult {
 // abandoned (the lines already sent belong to another state of the table).
 WindowResult serializeMenuCacheWindow(const SDFileTable& table, ListingCursor& cursor, size_t budget, std::string& out);
 
+// Receives a streamed listing one line at a time (no '\n'). Returns false to
+// stop the listing: the line was not sent (out of time) or the host stopped
+// reading (the line was sent but the reply is already cut).
+class StreamSink {
+public:
+    virtual ~StreamSink()             = default;
+    virtual bool line(const char* text) = 0;
+};
+
+enum class StreamResult {
+    Done,     // every line, SDCACHE-END last, went to the sink
+    Changed,  // the table changed mid-listing: no footer was sent
+    Stopped,  // the sink stopped the listing: no footer, or a cut reply
+};
+
+// The $SD/ListMenu emitter: streams the whole listing to `sink` window by
+// window (serializeMenuCacheWindow), taking table.mutex() only to fill each
+// window, never while a line is being sent. `chunk` is the window buffer;
+// reserve kListingWindowCapacity(window) in it to allocate nothing here.
+StreamResult streamMenuCache(const SDFileTable& table, size_t window, std::string& chunk, StreamSink& sink);
+
 // Streams the well-formed empty listing (n=0). Used when no SD-menu arena is
 // available (no OLED / legacy backend). Matches serializeMenuCache() on an empty,
 // freshly-built table.

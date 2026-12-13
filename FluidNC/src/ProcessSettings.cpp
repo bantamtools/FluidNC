@@ -254,6 +254,9 @@ static void show_settings(Channel& out, type_t type) {
     }
 }
 static Error report_normal_settings(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
+    // $$ is the GRBL settings dump senders parse, longer than the output
+    // queue: hold it so no setting line is dropped (BT_SVG ).
+    OutputQueue::ReplyHold::Scope hold(out.replyHold(), reply_hold_owner());
     show_settings(out, GRBL);  // GRBL non-axis settings
     return Error::Ok;
 }
@@ -498,6 +501,8 @@ static Error go_to_sleep(const char* value, WebUI::AuthenticationLevel auth_leve
 }
 static Error get_report_build_info(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
     if (!value) {
+        // $I: the host reads its [VER:] line to identify the firmware (BT_SVG ).
+        OutputQueue::ReplyHold::Scope hold(out.replyHold(), reply_hold_owner());
         report_build_info(build_info->get(), out);
         //  Studio's reconnect probe sends `$I` alongside `?`; re-emit the
         // cached pause instruction so a mid-pause reconnect recovers it. Self-gated.

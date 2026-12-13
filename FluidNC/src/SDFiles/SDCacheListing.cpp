@@ -7,6 +7,7 @@
 
 #include <cstdio>   // snprintf
 #include <cstring>  // memcpy
+#include <mutex>    // std::lock_guard (streamMenuCache)
 
 namespace {
 
@@ -125,6 +126,32 @@ WindowResult serializeMenuCacheWindow(const SDFileTable& table, ListingCursor& c
         out += '\n';
     }
     return cursor.phase == ListingCursor::Phase::Done ? WindowResult::Done : WindowResult::More;
+}
+
+StreamResult streamMenuCache(const SDFileTable& table, size_t window, std::string& chunk, StreamSink& sink) {
+    ListingCursor cursor;
+    for (;;) {
+        chunk.clear();
+        WindowResult r;
+        {
+            std::lock_guard<std::recursive_mutex> lk(table.mutex());  // held only to fill the window
+            r = serializeMenuCacheWindow(table, cursor, window, chunk);
+        }
+        if (r == WindowResult::Changed) {
+            return StreamResult::Changed;
+        }
+        // Each line of the window ends in '\n': hand them over one by one.
+        size_t start = 0;
+        for (size_t nl; (nl = chunk.find('\n', start)) != std::string::npos; start = nl + 1) {
+            chunk[nl] = '\0';
+            if (!sink.line(chunk.c_str() + start)) {
+                return StreamResult::Stopped;
+            }
+        }
+        if (r == WindowResult::Done) {
+            return StreamResult::Done;
+        }
+    }
 }
 
 }  // namespace sdfiles

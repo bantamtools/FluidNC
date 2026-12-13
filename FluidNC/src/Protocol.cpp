@@ -512,7 +512,10 @@ struct RtosOutputPort {
     }
 };
 
-static void enqueue_message(LogMessage& msg, bool droppable) {
+// `hold` is the addressed channel's reply hold (Channel::replyHold()), which
+// keeps a host-parsed reply from dropping (OutputQueueRules.h enqueueLine), or
+// nullptr when the caller set the droppability explicitly.
+static bool enqueue_message(LogMessage& msg, bool droppable, OutputQueue::ReplyHold* hold) {
     // Count this queued reference to the channel up front; deliver_message
     // releases it after delivery, and the drop path (discard) releases it too.
     // The kill-drain in AllChannels::pollLine() will not free the channel
@@ -521,9 +524,16 @@ static void enqueue_message(LogMessage& msg, bool droppable) {
         msg.channel->pendingOutInc();
     }
     // Never block the sole drainer, even for an ack.
-    const bool     onDrainer = outputTask && xTaskGetCurrentTaskHandle() == outputTask;
-    RtosOutputPort port;
-    OutputQueue::enqueue(port, msg, droppable, onDrainer, messages_dropped);
+    const TaskHandle_t self      = xTaskGetCurrentTaskHandle();
+    const bool         onDrainer = outputTask && self == outputTask;
+    RtosOutputPort     port;
+    return OutputQueue::enqueueLine(port, msg, droppable, hold, self, onDrainer, messages_dropped);
+}
+
+const void* reply_hold_owner() {
+    const State st          = sys.state;
+    const bool  idleOrAlarm = st == State::Idle || st == State::Alarm || st == State::ConfigAlarm;
+    return OutputQueue::replyHoldOwner(idleOrAlarm, xTaskGetCurrentTaskHandle());
 }
 
 void drain_messages() {
@@ -555,7 +565,7 @@ void drain_messages() {
 void send_line(Channel& channel, const char* line) {
     if (outputTask) {
         LogMessage msg { &channel, (void*)line, false };
-        enqueue_message(msg, !is_ack_line(line));
+        enqueue_message(msg, !is_ack_line(line), &channel.replyHold());
     } else {
         channel.println(line);
     }
@@ -572,7 +582,7 @@ void send_line(Channel& channel, const char* line) {
 void send_line(Channel& channel, const std::string* line) {
     if (outputTask) {
         LogMessage msg { &channel, (void*)line, true };
-        enqueue_message(msg, !is_ack_line(line->c_str()));
+        enqueue_message(msg, !is_ack_line(line->c_str()), &channel.replyHold());
     } else {
         channel.println(line->c_str());
         delete line;
@@ -605,7 +615,7 @@ void send_line(Channel& channel, const std::string& line) {
 void send_line(Channel& channel, const char* line, bool droppable) {
     if (outputTask) {
         LogMessage msg { &channel, (void*)line, false };
-        enqueue_message(msg, droppable);
+        enqueue_message(msg, droppable, nullptr);
     } else {
         channel.println(line);
     }
@@ -613,7 +623,7 @@ void send_line(Channel& channel, const char* line, bool droppable) {
 void send_line(Channel& channel, const std::string* line, bool droppable) {
     if (outputTask) {
         LogMessage msg { &channel, (void*)line, true };
-        enqueue_message(msg, droppable);
+        enqueue_message(msg, droppable, nullptr);
     } else {
         channel.println(line->c_str());
         delete line;

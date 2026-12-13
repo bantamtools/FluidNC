@@ -275,6 +275,9 @@ namespace WebUI {
 
     // Used by js/statusdlg.js
     static Error showSysStats(char* parameter, AuthenticationLevel auth_level, Channel& out) {  // ESP420
+        // Host-parsed (Studio's version read; bench scripts read the dropped
+        // count) and ~40 lines, longer than the output queue (BT_SVG ).
+        OutputQueue::ReplyHold::Scope hold(out.replyHold(), reply_hold_owner());
         log_to(out, "Chip ID: ", (uint16_t)(ESP.getEfuseMac() >> 32));
         log_to(out, "CPU Cores: ", ESP.getChipCores());
         log_to(out, "CPU Frequency: ", ESP.getCpuFreqMHz() << "Mhz");
@@ -472,6 +475,8 @@ namespace WebUI {
     // this command returns "error:N", which the host fails OPEN via its
     // firmware-version gate.)
     static Error checksumSDFile(char* parameter, AuthenticationLevel auth_level, Channel& out) {  // ESP222
+        // The host frames this reply on its one [CHECKSUM:...] line (BT_SVG ).
+        OutputQueue::ReplyHold::Scope hold(out.replyHold(), reply_hold_owner());
         if (!parameter || *parameter == '\0') {
             log_to(out, "[CHECKSUM:ERR:MISSING_PATH]");
             return Error::Ok;
@@ -533,6 +538,8 @@ namespace WebUI {
     // 2-arg log_to does not auto-append). Idle-gated by the framework cmdChecker,
     // like ESP222.
     static Error sizeSDFile(char* parameter, AuthenticationLevel auth_level, Channel& out) {  // ESP223
+        // The host frames this reply on its one [SIZE:...] line (BT_SVG ).
+        OutputQueue::ReplyHold::Scope hold(out.replyHold(), reply_hold_owner());
         if (!parameter || *parameter == '\0') {
             log_to(out, "[SIZE:ERR:MISSING_PATH]");
             return Error::Ok;
@@ -757,7 +764,13 @@ namespace WebUI {
     }
 
     static Error listFilesystem(const char* fs, const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
-        std::error_code ec;
+        // A host frames $SD/List on its closing "[/sd/ Free:...]" line, and a
+        // listing is easily longer than the output queue (BT_SVG ).
+        // No total time budget here: the time goes mostly to reading the card,
+        // and a large card may take long to list. A host that stops reading is
+        // bounded by the per-line give-up below (one 250 ms wait).
+        OutputQueue::ReplyHold::Scope hold(out.replyHold(), reply_hold_owner());
+        std::error_code               ec;
 
         FluidPath fpath { value, fs, ec };
         if (ec) {
@@ -809,6 +822,9 @@ namespace WebUI {
                     log_to(out, "[FILE: ", std::string(iter.depth(), ' ').c_str() << dir_entry.path().filename() << "|SIZE:" << size);
                 }
             }
+            if (hold.gaveUp()) {
+                return Error::MessageFailed;  // a held line was dropped: the reply is cut
+            }
             std::error_code stepEc;
             iter.increment(stepEc);
             if (stepEc) {
@@ -840,23 +856,72 @@ namespace WebUI {
     }
 
     static Error listMenuCache(char* parameter, AuthenticationLevel auth_level, Channel& out) {
-        // Stream each line straight to the channel. The 3-arg log_to form copies
-        // the line (no async use-after-free); lines start with S/F/D, never '['.
-        struct ChannelSink : public sdfiles::ListingSink {
-            Channel& _out;
-            explicit ChannelSink(Channel& o) : _out(o) {}
-            void line(const char* text) override { log_to(_out, "", text); }
-        } sink(out);
+        // (BT_SVG ) The host frames this reply on its SDCACHE-END footer and
+        // checks the entry count, so no line may be lost. The listing is far
+        // longer than the 10-slot output queue; as droppable lines, a burst lost
+        // its tail (on the bench, 0 of 10 41-file listings arrived whole). The
+        // hold makes each line wait for queue space instead; once a line still
+        // cannot be queued (host not reading), the hold ends and the listing
+        // stops, so a stalled host costs one bounded wait, not one per line.
+        // An error ends a cut listing: with no footer, the host fails it at
+        // once instead of waiting out its timeout.
+        OutputQueue::ReplyHold::Scope hold(out.replyHold(), reply_hold_owner());
 
-        if (config && config->_oled && config->_oled->_menu) {
-            auto& table = config->_oled->_menu->sd_table();
-            std::lock_guard<std::recursive_mutex> lk(table.mutex());
-            sdfiles::serializeMenuCache(table, sink);
-        } else {
+        // The 3-arg log_to form copies the line (no async use-after-free);
+        // lines start with S/F/D, never '['.
+        if (!(config && config->_oled && config->_oled->_menu)) {
             // No arena on this build/hardware: well-formed empty listing.
+            struct ChannelSink : public sdfiles::ListingSink {
+                Channel& _out;
+                explicit ChannelSink(Channel& o) : _out(o) {}
+                void line(const char* text) override { log_to(_out, "", text); }
+            } sink(out);
             sdfiles::serializeEmptyMenuCache(sink);
+            return Error::Ok;
         }
-        return Error::Ok;
+
+        // Paced lines take as long as the host takes to read them, so the arena
+        // lock (which the OLED menu and the SD scan also take) is held only to
+        // fill each window, never while a line waits, as in /sdmenu.
+        constexpr size_t WINDOW = 512;
+        std::string      chunk;
+        try {
+            chunk.reserve(sdfiles::kListingWindowCapacity(WINDOW));
+        } catch (const std::bad_alloc&) {
+            log_error_to(out, "Cannot list the SD card: out of memory");
+            return Error::FsFailedBusy;
+        }
+        // A host that reads, but only as fast as the USB write timeout lets
+        // lines through, never makes a held line give up, so the listing also
+        // has a time budget, checked before every line: 7 s, under Studio's
+        // 10 s listing timeout, so the error reaches the host before it gives
+        // up. A whole listing of a full arena takes a few seconds.
+        struct HeldSink : public sdfiles::StreamSink {
+            Channel&                             _out;
+            const OutputQueue::ReplyHold::Scope& _hold;
+            const uint32_t                       _started = millis();
+            HeldSink(Channel& o, const OutputQueue::ReplyHold::Scope& h) : _out(o), _hold(h) {}
+            bool line(const char* text) override {
+                if (OutputQueue::replyOverBudget(_started, millis())) {
+                    return false;
+                }
+                log_to(_out, "", text);
+                return !_hold.gaveUp();  // a held line was dropped: the reply is cut
+            }
+        } sink(out, hold);
+
+        switch (sdfiles::streamMenuCache(config->_oled->_menu->sd_table(), WINDOW, chunk, sink)) {
+            case sdfiles::StreamResult::Done:
+                return Error::Ok;
+            case sdfiles::StreamResult::Changed:
+                // The lines already sent belong to another state of the table:
+                // no footer, and an error the host fails on at once.
+                log_info_to(out, "The SD list changed while it was being listed; list it again");
+                return Error::FsFailedBusy;
+            case sdfiles::StreamResult::Stopped:
+                return Error::MessageFailed;  // the host stopped reading, or out of time
+        }
+        return Error::MessageFailed;  // not reached: every StreamResult is handled above (-Wswitch)
     }
 
     static Error listLocalFiles(char* parameter, AuthenticationLevel auth_level, Channel& out) {  // No ESP command
